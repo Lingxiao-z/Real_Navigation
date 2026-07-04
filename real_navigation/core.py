@@ -170,7 +170,7 @@ class RuleAvoidanceRuntime:
             else float(goal_distance_m)
         )
         decision = self.navigator.compute_control(
-            _as_pil_rgb(image),
+            image,
             goal_heading_rad=float(resolved_goal_heading_rad),
             goal_distance_m=float(resolved_goal_distance_m),
             camera_info=camera_info,

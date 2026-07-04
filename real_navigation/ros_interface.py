@@ -55,31 +55,42 @@ def camera_info_message_to_dict(message: Any) -> dict[str, Any]:
     }
 
 
-def ros_image_message_to_pil(message: Any) -> PILImage.Image:
+def ros_image_message_to_rgb_array(message: Any) -> np.ndarray:
     encoding = str(getattr(message, "encoding", "rgb8")).lower()
     height = int(message.height)
     width = int(message.width)
+    step = int(getattr(message, "step", 0) or 0)
     data = np.frombuffer(message.data, dtype=np.uint8)
 
     if encoding in {"rgb8", "bgr8"}:
-        frame = data.reshape(height, width, 3)
+        row_width = step if step > 0 else width * 3
+        frame = data.reshape(height, row_width)[:, : width * 3].reshape(height, width, 3)
         if encoding == "bgr8":
             frame = frame[:, :, ::-1]
-        return PILImage.fromarray(frame, mode="RGB")
+        return np.ascontiguousarray(frame)
     if encoding in {"rgba8", "bgra8"}:
-        frame = data.reshape(height, width, 4)
+        row_width = step if step > 0 else width * 4
+        frame = data.reshape(height, row_width)[:, : width * 4].reshape(height, width, 4)
         if encoding == "bgra8":
-            frame = frame[:, :, [2, 1, 0, 3]]
-        return PILImage.fromarray(frame, mode="RGBA").convert("RGB")
+            frame = frame[:, :, [2, 1, 0]]
+        else:
+            frame = frame[:, :, :3]
+        return np.ascontiguousarray(frame)
     if encoding in {"mono8", "8uc1"}:
-        frame = data.reshape(height, width)
-        return PILImage.fromarray(frame, mode="L").convert("RGB")
+        row_width = step if step > 0 else width
+        frame = data.reshape(height, row_width)[:, :width]
+        return np.repeat(frame[:, :, None], 3, axis=2)
 
-    channels = max(int(message.step) // max(width, 1), 1)
-    frame = data.reshape(height, width, channels)
+    row_width = step if step > 0 else max(data.size // max(height, 1), width)
+    channels = max(row_width // max(width, 1), 1)
+    frame = data.reshape(height, row_width)[:, : width * channels].reshape(height, width, channels)
     if channels == 1:
-        return PILImage.fromarray(frame[:, :, 0], mode="L").convert("RGB")
-    return PILImage.fromarray(frame[:, :, :3], mode="RGB")
+        return np.repeat(frame[:, :, :1], 3, axis=2)
+    return np.ascontiguousarray(frame[:, :, :3])
+
+
+def ros_image_message_to_pil(message: Any) -> PILImage.Image:
+    return PILImage.fromarray(ros_image_message_to_rgb_array(message), mode="RGB")
 
 
 def twist_from_command(command: VelocityCommand) -> Any:
@@ -151,7 +162,7 @@ class Ros1RuleAvoidanceNode:
         self.point_goal_active = bool(point_goal_active)
         self.rate_hz = float(rate_hz)
         self._lock = threading.Lock()
-        self._image: PILImage.Image | None = None
+        self._image: np.ndarray | None = None
         self._camera_info: dict[str, Any] | None = None
         self._frame_id = 0
         self._first_image_logged = False
@@ -177,7 +188,7 @@ class Ros1RuleAvoidanceNode:
 
     def _image_callback(self, message: Any) -> None:
         try:
-            image = ros_image_message_to_pil(message)
+            image = ros_image_message_to_rgb_array(message)
         except Exception as exc:
             self.rospy.logwarn("OmniGuard image decode failed: %s", exc)
             return
@@ -216,9 +227,9 @@ class Ros1RuleAvoidanceNode:
                 f"model={camera_info['distortion_model']}"
             )
 
-    def _snapshot(self) -> tuple[int, PILImage.Image | None, dict[str, Any] | None]:
+    def _snapshot(self) -> tuple[int, np.ndarray | None, dict[str, Any] | None]:
         with self._lock:
-            image = None if self._image is None else self._image.copy()
+            image = self._image
             camera_info = None if self._camera_info is None else dict(self._camera_info)
             return self._frame_id, image, camera_info
 
@@ -310,7 +321,7 @@ class Ros1DiffusionPolicyNode:
         self.topics = topics
         self.rate_hz = float(rate_hz)
         self._lock = threading.Lock()
-        self._image: PILImage.Image | None = None
+        self._image: np.ndarray | None = None
         self._camera_info: dict[str, Any] | None = None
         self._pose: dict[str, float] | None = None
         self._frame_id = 0
@@ -332,7 +343,7 @@ class Ros1DiffusionPolicyNode:
 
     def _image_callback(self, message: Any) -> None:
         try:
-            image = ros_image_message_to_pil(message)
+            image = ros_image_message_to_rgb_array(message)
         except Exception as exc:
             self.rospy.logwarn("OmniGuard diffusion image decode failed: %s", exc)
             return
@@ -359,9 +370,9 @@ class Ros1DiffusionPolicyNode:
         with self._lock:
             self._pose = pose
 
-    def _snapshot(self) -> tuple[int, PILImage.Image | None, dict[str, Any] | None, dict[str, float] | None]:
+    def _snapshot(self) -> tuple[int, np.ndarray | None, dict[str, Any] | None, dict[str, float] | None]:
         with self._lock:
-            image = None if self._image is None else self._image.copy()
+            image = self._image
             camera_info = None if self._camera_info is None else dict(self._camera_info)
             pose = None if self._pose is None else dict(self._pose)
             return self._frame_id, image, camera_info, pose

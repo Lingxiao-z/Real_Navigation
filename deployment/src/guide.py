@@ -9,6 +9,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from PIL import Image as PILImage
 
 from omniguard_esdf.config import load_yaml_config
 from omniguard_esdf.controllers.polar_esdf_controller import PolarEsdfController
@@ -28,6 +29,29 @@ def _trace(message: str) -> None:
 
 def from_numpy(array: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(array).float()
+
+
+def _image_to_rgb_array(img) -> np.ndarray:
+    if isinstance(img, np.ndarray):
+        array = np.asarray(img)
+        if array.ndim == 2:
+            return cv2.cvtColor(array.astype(np.uint8, copy=False), cv2.COLOR_GRAY2RGB)
+        if array.ndim != 3 or array.shape[2] not in {3, 4}:
+            raise ValueError(f"Expected image as HxW, HxWx3, or HxWx4 array, got {array.shape}")
+        if array.shape[2] == 4:
+            array = array[:, :, :3]
+        return np.ascontiguousarray(array.astype(np.uint8, copy=False))
+    if isinstance(img, (str, Path)):
+        return np.array(PILImage.open(img).convert("RGB"), copy=True)
+    if isinstance(img, PILImage.Image):
+        return np.array(img.convert("RGB"), copy=True)
+    if hasattr(img, "convert"):
+        return np.array(img.convert("RGB"), copy=True)
+    raise TypeError(f"Unsupported image type: {type(img)!r}")
+
+
+def _rgb_to_bgr(frame_rgb: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
 
 
 def _config_section(config: dict[str, Any], key: str) -> dict[str, Any]:
@@ -271,9 +295,11 @@ class PathGuide:
         )
         return world_ps_inflated
 
+    def _frame_to_rgb(self, img) -> np.ndarray:
+        return _image_to_rgb_array(img)
+
     def _frame_to_bgr(self, img) -> np.ndarray:
-        rgb_image = np.array(img.convert("RGB"), copy=False)
-        return cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
+        return _rgb_to_bgr(self._frame_to_rgb(img))
 
     def _build_guidance_risk_map(self, esdf_grid_m: np.ndarray, occupancy_grid: np.ndarray) -> np.ndarray:
         esdf_max_dist = float(self.controller.rule_config["esdf_max_dist"])
@@ -293,8 +319,8 @@ class PathGuide:
     def get_cost_map_via_esdf(self, img, camera_info: dict[str, Any] | None = None) -> None:
         if camera_info is not None:
             self.set_runtime_camera_info(camera_info)
-        frame_bgr = self._frame_to_bgr(img)
-        output = self.inference.run(frame_bgr)
+        frame_rgb = self._frame_to_rgb(img)
+        output = self.inference.run(frame_rgb, color_format="rgb")
         self.latest_model_output = output
         goal_heading_rad = np.deg2rad(self.debug_goal_heading_deg)
         radar_state = analyze_radar(
@@ -325,7 +351,7 @@ class PathGuide:
 
         if not self._first_esdf_debug_saved and self.debug_save_first_esdf and self.debug_dir is not None:
             self._save_first_esdf_debug(
-                frame_bgr=frame_bgr,
+                frame_bgr=_rgb_to_bgr(frame_rgb),
                 output=output,
                 geometry=geometry,
             )
@@ -467,9 +493,11 @@ class RuleEsdfNavigator:
         self.latest_camera_info = None if camera_info is None else dict(camera_info)
         self.inference.set_runtime_camera_info(camera_info)
 
+    def _frame_to_rgb(self, img) -> np.ndarray:
+        return _image_to_rgb_array(img)
+
     def _frame_to_bgr(self, img) -> np.ndarray:
-        rgb_image = np.array(img.convert("RGB"), copy=False)
-        return cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
+        return _rgb_to_bgr(self._frame_to_rgb(img))
 
     def compute_control(
         self,
@@ -491,10 +519,10 @@ class RuleEsdfNavigator:
                 f"camera_info={'yes' if camera_info is not None else 'no'} "
                 f"point_goal_active={point_goal_active}"
             )
-        frame_bgr = self._frame_to_bgr(img)
+        frame_rgb = self._frame_to_rgb(img)
         if trace_this_frame:
-            _trace(f"frame converted to BGR shape={frame_bgr.shape}")
-        output = self.inference.run(frame_bgr)
+            _trace(f"frame converted to RGB shape={frame_rgb.shape}")
+        output = self.inference.run(frame_rgb, color_format="rgb")
         if trace_this_frame:
             _trace("traversability inference finished")
         self.latest_model_output = output
@@ -579,6 +607,7 @@ class RuleEsdfNavigator:
             and self.debug_dir is not None
             and (self.debug_save_first_esdf or self.debug_save_first_rule)
         ):
+            frame_bgr = _rgb_to_bgr(frame_rgb)
             if self.debug_save_first_esdf:
                 save_first_esdf_debug_panel(
                     path=self.debug_dir / self.debug_filename,
@@ -647,6 +676,7 @@ class RuleEsdfNavigator:
             "visible_width_deg": float(scoring.visible_width_deg),
             "observed_bins": int(scoring.observed_bins),
             "observed_angle_bins": int(np.count_nonzero(geometry.processed.observed_angle_mask)),
+            "traversability_latency_ms": float(output.latency_ms),
             "geometry_time_ms": float(geometry.geometry_time_ms),
         }
 

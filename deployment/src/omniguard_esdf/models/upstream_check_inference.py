@@ -501,6 +501,7 @@ class UpstreamTraversabilityInference:
             config.get("model", {}).get("azimuth_tensor_cache", {}).get("enabled", True)
         )
         self._azimuth_tensor_cache: dict[tuple[Any, ...], torch.Tensor] = {}
+        self._observed_angle_mask_cache: dict[tuple[Any, int], np.ndarray] = {}
         self._fisheye_rays_cache: dict[tuple[Any, ...], np.ndarray] = {}
         self._unik3d_ray_generator: UniK3DRayGenerator | None = None
 
@@ -647,7 +648,7 @@ class UpstreamTraversabilityInference:
     def _ensure_fisheye_rays(
         self,
         *,
-        frame_bgr: np.ndarray,
+        frame_bgr: np.ndarray | None,
         camera_model: str,
         intrinsics: dict[str, Any],
         orig_h: int,
@@ -713,6 +714,8 @@ class UpstreamTraversabilityInference:
             )
 
         generator = self._unik3d_generator()
+        if frame_bgr is None:
+            raise RuntimeError("Fisheye UniK3D ray generation requires a BGR frame.")
         rays = generator.infer_rays(frame_bgr)
         if rays.shape[:2] != (orig_h, orig_w):
             raise RuntimeError(f"UniK3D rays shape {rays.shape[:2]} does not match RGB shape {(orig_h, orig_w)}")
@@ -740,6 +743,7 @@ class UpstreamTraversabilityInference:
         if camera_info is None:
             if self._runtime_camera_info is not None and self._azimuth_tensor_cache_enabled:
                 self._azimuth_tensor_cache.clear()
+                self._observed_angle_mask_cache.clear()
             self._runtime_camera_info = None
             self._fisheye_rays_cache.clear()
             return
@@ -764,18 +768,25 @@ class UpstreamTraversabilityInference:
         self._runtime_camera_info = new_runtime_camera_info
         if self._azimuth_tensor_cache_enabled:
             self._azimuth_tensor_cache.clear()
+            self._observed_angle_mask_cache.clear()
         self._fisheye_rays_cache.clear()
 
     def preprocess(
         self,
-        frame_bgr: np.ndarray,
-    ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int], tuple[int, int], str, dict[str, Any]]:
-        if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
-            raise ValueError(f"Expected BGR frame with shape HxWx3, got {frame_bgr.shape}")
+        frame: np.ndarray,
+        *,
+        color_format: str = "bgr",
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int], tuple[int, int], str, dict[str, Any], tuple[Any, ...]]:
+        if frame.ndim != 3 or frame.shape[2] != 3:
+            raise ValueError(f"Expected frame with shape HxWx3, got {frame.shape}")
 
-        orig_h, orig_w = frame_bgr.shape[:2]
+        resolved_color_format = str(color_format or "bgr").strip().lower()
+        if resolved_color_format not in {"bgr", "rgb"}:
+            raise ValueError(f"Unsupported color_format: {color_format!r}")
+
+        orig_h, orig_w = frame.shape[:2]
         resize_h, resize_w = _compute_target_hw(orig_h, orig_w, self._img_size)
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        rgb = frame if resolved_color_format == "rgb" else cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         resized = cv2.resize(rgb, (resize_w, resize_h), interpolation=cv2.INTER_LINEAR)
         normalized = resized.astype(np.float32) / 255.0
         normalized = (normalized - self._mean) / self._std
@@ -789,8 +800,15 @@ class UpstreamTraversabilityInference:
             image_width=orig_w,
             image_height=orig_h,
         )
+        frame_bgr_for_rays = (
+            frame
+            if resolved_color_format == "bgr"
+            else cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            if camera_model == "fisheye"
+            else None
+        )
         intrinsics = self._ensure_fisheye_rays(
-            frame_bgr=frame_bgr,
+            frame_bgr=frame_bgr_for_rays,
             camera_model=camera_model,
             intrinsics=intrinsics,
             orig_h=orig_h,
@@ -816,7 +834,7 @@ class UpstreamTraversabilityInference:
             ).to(self.device)
             if self._azimuth_tensor_cache_enabled:
                 self._azimuth_tensor_cache[cache_key] = azimuth_tensor
-        return image_tensor, azimuth_tensor, (resize_h, resize_w), (orig_h, orig_w), camera_model, intrinsics
+        return image_tensor, azimuth_tensor, (resize_h, resize_w), (orig_h, orig_w), camera_model, intrinsics, cache_key
 
     def apply_exist_usage(
         self,
@@ -835,8 +853,11 @@ class UpstreamTraversabilityInference:
         raise ValueError(f"Unsupported exist_logit usage: {usage}")
 
     @torch.inference_mode()
-    def run(self, frame_bgr: np.ndarray) -> ModelOutput:
-        image_tensor, azimuth_tensor, resize_hw, original_hw, camera_model, intrinsics = self.preprocess(frame_bgr)
+    def run(self, frame_bgr: np.ndarray, *, color_format: str = "bgr") -> ModelOutput:
+        image_tensor, azimuth_tensor, resize_hw, original_hw, camera_model, intrinsics, cache_key = self.preprocess(
+            frame_bgr,
+            color_format=color_format,
+        )
         start = time.perf_counter()
         combined_distance, exist_logit, raw_distance = self.model(image_tensor, azimuth_tensor)
         latency_ms = (time.perf_counter() - start) * 1000.0
@@ -846,13 +867,22 @@ class UpstreamTraversabilityInference:
         logit_np = exist_logit[0].detach().cpu().numpy().astype(np.float32)
         exist_probability = 1.0 / (1.0 + np.exp(-logit_np))
         effective = self.apply_exist_usage(combined_np, raw_np, exist_probability)
-        observed_angle_mask = _observed_angle_mask_from_azimuth_tensor(
-            azimuth_tensor,
-            num_angles=int(effective.shape[0]),
+        observed_cache_key = (cache_key, int(effective.shape[0]))
+        observed_angle_mask = (
+            self._observed_angle_mask_cache.get(observed_cache_key)
+            if self._azimuth_tensor_cache_enabled
+            else None
         )
+        if observed_angle_mask is None:
+            observed_angle_mask = _observed_angle_mask_from_azimuth_tensor(
+                azimuth_tensor,
+                num_angles=int(effective.shape[0]),
+            ).astype(bool, copy=False)
+            if self._azimuth_tensor_cache_enabled:
+                self._observed_angle_mask_cache[observed_cache_key] = observed_angle_mask
         return ModelOutput(
-            image_tensor=image_tensor.detach().cpu(),
-            azimuth_tensor=azimuth_tensor.detach().cpu(),
+            image_tensor=image_tensor.detach(),
+            azimuth_tensor=azimuth_tensor.detach(),
             camera_model=camera_model,
             camera_intrinsics={k: v for k, v in intrinsics.items() if k != "rays"},
             camera_geometry=_camera_geometry_dict(

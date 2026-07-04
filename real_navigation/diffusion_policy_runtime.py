@@ -354,6 +354,11 @@ class DiffusionNavigationRuntime:
             )
         if self.use_guide and self.pathguide is not None:
             self.pathguide.get_cost_map_via_esdf(self.context_queue[-1], camera_info=self.runtime_camera_info)
+        traversability_latency_ms = (
+            None
+            if self.pathguide is None or self.pathguide.latest_model_output is None
+            else float(self.pathguide.latest_model_output.latency_ms)
+        )
 
         obs_images = torch.split(obs_images, 3, dim=1)
         obs_images = torch.cat(obs_images, dim=1).to(self.device)
@@ -476,6 +481,7 @@ class DiffusionNavigationRuntime:
             "selected_sample_index": int(selected_num),
             "waypoint": chosen_waypoint.tolist(),
             "inference_sec": inference_sec,
+            "traversability_latency_ms": traversability_latency_ms,
             "use_guide": bool(self.use_guide),
             "model_key": self.model_key,
             "goal_type": self.goal_type,
