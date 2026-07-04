@@ -1,0 +1,92 @@
+model: # real_navigation 共用 traversability / ESDF 模型配置。
+  checkpoint_path: ${DEPLOYMENT_ROOT}/checkpoints/traversability_omni/best_fine_tuning.pth # traversability 模型权重路径。
+  device: cuda:1 # 默认推理设备，运行时通常会被外部 device 覆盖。
+  azimuth_tensor_cache: # 方位角张量缓存配置。
+    enabled: true # 是否缓存由内参生成的 azimuth tensor。
+  input: # 输入图像预处理配置。
+    long_edge: 512 # 送入模型前长边缩放目标尺寸。
+    multiple_of: 16 # 缩放后尺寸需要对齐到的倍数。
+    allow_upscale: false # 小图是否允许被放大到 long_edge。
+  normalize: # RGB 归一化参数。
+    mean: [0.485, 0.456, 0.406] # 归一化均值。
+    std: [0.229, 0.224, 0.225] # 归一化标准差。
+  camera: # 相机模型与内参配置。
+    model: auto # auto 根据 CameraInfo.distortion_model 识别 pinhole / fisheye / equirectangular。
+    use_ros_camera_info: true # 是否优先使用运行时输入的 camera_info。
+    generate_fisheye_rays_with_unik3d: false # 真机默认不依赖可选 UniK3D；fisheye 请通过 ROS CameraInfo/自定义字段提供 rays_path。
+    rays_cache_dir: "" # 运行时由算法层设置到当前输出目录/runtime_camera_rays。
+    rays_cache_format: rays_lr8_fp16 # rays 缓存格式；保存 8x 降采样 float16 光线。
+    frame_id: jackal_camera_first_person # 默认相机坐标系；仅在没有 ROS CameraInfo 时使用。
+    width: 1920 # 默认图像宽度，来自 pinhole_90 snapshot；仅在没有 ROS CameraInfo 时使用。
+    height: 1080 # 默认图像高度，来自 pinhole_90 snapshot；仅在没有 ROS CameraInfo 时使用。
+    distortion_model: plumb_bob # 默认畸变模型，auto 无 ROS CameraInfo 时据此推断为 pinhole。
+    d: [0.0, 0.0, 0.0, 0.0, 0.0] # 默认畸变参数。
+    k: [960.0, 0.0, 960.0, 0.0, 960.0, 540.0, 0.0, 0.0, 1.0] # 默认 CameraInfo.K。
+    r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] # 默认 CameraInfo.R。
+    p: [960.0, 0.0, 960.0, 0.0, 0.0, 960.0, 540.0, 0.0, 0.0, 0.0, 1.0, 0.0] # 默认 CameraInfo.P。
+    fx: 960.0 # 默认焦距 fx，对应 1920 宽图像约 90 度水平 FOV。
+    fy: 960.0 # 默认焦距 fy。
+    cx: 960.0 # 默认主点 cx。
+    cy: 540.0 # 默认主点 cy。
+    unik3d: # 本地 UniK3D rays 生成器配置，仅 fisheye 用。
+      model_dir: ${DEPLOYMENT_ROOT}/checkpoints/unik3d-vitl
+      device: "" # 空字符串表示复用 traversability 推理 device。
+      resolution_level: 9
+      interpolation_mode: bilinear
+  architecture: # 模型结构相关覆盖项。
+    force_multi_scale: null # 是否强制覆盖 checkpoint 中的 multi-scale 设置，null 表示不覆盖。
+    multiscale_layer_indices: [2, 5, 8, 11] # multi-scale 特征提取层索引。
+  exist_logit: # 障碍存在概率与距离融合规则。
+    usage: combined_distance # effective distance 的生成方式。
+    probability_threshold: 0.5 # 使用阈值模式时的存在概率阈值。
+    free_space_distance_m: 100.0 # 被视为自由空间时回填的超大距离。
+
+controllers: # 共用雷达解析、Occupancy Grid 和 ESDF 计算配置。
+  radar: # 360 距离与概率的一维雷达规则。
+    danger_distance_m: 0.5 # 判定危险距离的阈值。
+    traversable_distance_m: 0.7 # 判定可通行距离的阈值。
+    goal_blocked_distance_m: 0.5 # 目标方向被遮挡时的距离阈值。
+    front_sector_half_width_deg: 25.0 # 正前方扇区半宽角。
+    side_sector_min_deg: 35.0 # 侧方统计扇区的最小角度。
+    side_sector_max_deg: 120.0 # 侧方统计扇区的最大角度。
+  esdf: # 规则式与扩散避障共用的极坐标距离预处理、占据图和 ESDF 计算参数。
+    min_range: 0.05 # 距离裁剪的最小值。
+    max_range: 8.0 # 距离裁剪的最大值。
+    distance_ema_alpha: 0.7 # 距离序列 EMA 平滑系数。
+    angular_smooth_window: 5 # 环形角度平滑窗口大小。
+    angular_smooth_method: mean # 角度平滑方法，当前为均值。
+    use_existence_filter: false # 是否先用存在概率过滤距离。
+    existence_threshold: 0.5 # 使用存在概率过滤时的阈值。
+    fov_deg: 120.0 # 仅作为缺少运行时 observed_angle_mask 时的最后备用视场角；在线优先使用相机几何。
+    grid_x_min: -1.0 # 占据图/ESDF 网格前后方向最小 x。
+    grid_x_max: 8.0 # 占据图/ESDF 网格前后方向最大 x。
+    grid_y_min: -4.0 # 占据图/ESDF 网格左右方向最小 y。
+    grid_y_max: 4.0 # 占据图/ESDF 网格左右方向最大 y。
+    grid_resolution: 0.1 # 占据图/ESDF 网格分辨率。
+    free_space_fill_radius_cells: 0 # 自由空间填充膨胀半径；增大会让 free 区域更满。
+    robot_radius: 0.3 # 机器人半径；减小它会直接缩小占据图中的占据面积。
+    # robot_radius: 0.2 
+    safety_margin: 0.06 # 额外安全边界；减小它也会缩小占据图中的占据面积。
+    unknown_as_occupied: true # 未观测区域是否按占据处理。
+    unknown_penalty_dist_m: 0.35 # 未观测区域不按占据时施加的最小 ESDF 惩罚。
+    esdf_max_dist: 2.5 # ESDF 距离上限。
+
+visualization: # 首帧可视化专用配置，不参与在线 traversability 推理。
+  depth:
+    enabled: false # 真机在线默认关闭可选深度可视化；避障 ESDF 本身不依赖该深度后端。
+    device: "" # 空字符串表示复用 model.device。
+    cache_dir: "" # 运行时默认写到当前 debug 目录/runtime_depth。
+    rays_cache_format: rays_lr8_fp16 # fisheye rays 缓存格式；保存 8x 降采样 float16 光线。
+    da3: # pinhole 深度后端。
+      model_dir: ${DEPLOYMENT_ROOT}/checkpoints/DA3-LARGE
+      process_res: 504
+      process_res_method: upper_bound_resize
+    dap: # equirectangular/panorama 深度后端。
+      weights_dir: ${DEPLOYMENT_ROOT}/checkpoints/DAP-weights
+      config_path: ${REAL_NAVIGATION_ROOT}/third_party/dap/config/infer.yaml
+      depth_scale: 100.0
+    unik3d: # fisheye 深度和 rays 后端。
+      model_dir: ${DEPLOYMENT_ROOT}/checkpoints/unik3d-vitl
+      device: ""
+      resolution_level: 9
+      interpolation_mode: bilinear

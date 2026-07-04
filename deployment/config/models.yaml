@@ -1,0 +1,11 @@
+nomad:
+  config_path: ../../train/config/nomad.yaml
+  ckpt_path: ../checkpoints/nomad.pth
+
+navidiffusor:
+  config_path: ../../train/config/nomad.yaml
+  ckpt_path: ../checkpoints/navidiffusor.pth
+
+omniguard_navi:
+  config_path: ../../train/config/nomad.yaml
+  ckpt_path: ../checkpoints/navidiffusor.pth

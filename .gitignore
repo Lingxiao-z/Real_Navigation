@@ -1,0 +1,16 @@
+.agents/
+.codex/
+.git/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+outputs/
+
+# GitHub rejects regular Git blobs over 100 MB. Put this checkpoint in Git LFS
+# or distribute it separately.
+deployment/checkpoints/traversability_omni/best_fine_tuning.pth

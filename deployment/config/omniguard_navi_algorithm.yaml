@@ -1,0 +1,73 @@
+baseline: # real_navigation 无目标扩散探索默认参数；主流程不依赖任何目标或世界坐标。
+  model_key: omniguard_navi # OmniGuard deployment/config/models.yaml 中的模型键。
+  use_guide: true # OmniGuard Navi 默认启用 ESDF 风险图 guidance。
+  device: auto # 推理设备，auto 表示自动选择。
+  radius: 4 # 保留字段；无目标扩散探索不使用 topomap 检索。
+  close_threshold: 3.0 # 保留字段；无目标扩散探索不做子目标切换。
+  num_samples: 8 # 每步采样的候选轨迹数量。
+  waypoint_index: 2 # 选取第几个 waypoint 转成速度。
+  scale: 3.0 # 轨迹缩放系数，默认4.0。
+  command_hold_sec: null # 速度命令有效期；null/<=0 表示一直保持到下一次 policy.step() 发布新动作。
+  conda_env: OmniGuard # 推荐运行环境。
+
+task: # 真机默认任务：no_goal 探索，不依赖 image goal、point goal、topomap、odom 或世界坐标。
+  goal_type: no_goal # 主流程固定为 no_goal；goal_masked 只是等价兼容写法。
+  use_goal_image: false # 主流程必须保持 false，不使用 image goal。
+  topomap_dir: "" # 主流程不使用；target navigation 扩展时才填写。
+  topomap_position_file: "" # 主流程不使用；point-goal 扩展时才填写。
+  init_node: 0 # 主流程不使用。
+  goal_node: -1 # 主流程不使用。
+
+control: # 扩散 waypoint 到真机速度的默认控制参数。
+  max_v: 0.4 # 最大线速度 m/s。
+  max_w: 0.3 # 最大角速度 rad/s。
+  frame_rate: 10.0 # 控制频率，用于把 waypoint 换算为速度。
+
+success: # 仅目标导航扩展使用；无目标探索没有 goal reached 判定。
+  goal_reach_node_tolerance: 1 # image-goal 扩展使用。
+  localization_distance_threshold: 3.0 # image-goal 扩展使用。
+  goal_position_tolerance_m: 0.5 # point-goal 扩展使用。
+
+run: # 在线运行开关。
+  clear_cuda_cache: false # 每步后是否清 CUDA cache；默认关闭以减少抖动。
+
+ros: # ROS1 默认 topic 名，可被 run_diffusion_policy.py 命令行覆盖。
+  topics:
+    image: /camera/color/image_raw
+    camera_info: /camera/color/camera_info
+    odometry: /odom # 仅 point-goal 扩展需要；no_goal 主流程默认不订阅。
+    cmd_vel: /cmd_vel
+    status: /omniguard/status
+
+guidance: # OmniGuard ESDF guidance 配置。
+  esdf_config_path: ${DEPLOYMENT_ROOT}/config/esdf_guidance.yaml # 共用 ESDF / traversability 配置文件。
+  visualization_config_path: ${DEPLOYMENT_ROOT}/config/omniguard_visualization.yaml # 本目录内可视化链路配置文件。
+  loss: # 扩散 guidance 代价权重。
+    goal_scale: 0.05 # 仅 point-goal 扩展使用；no_goal 主流程不加入目标梯度。
+    collision_scale: 0.02 # ESDF 风险图碰撞项梯度缩放，默认0.01。
+    trajectory_scale_power: 1.0 # 沿轨迹时间步的梯度缩放幂次，1.0 表示线性递增。
+  robot: # 轨迹膨胀时使用的机器人几何参数。
+    width_m: 0.6 # 机器人宽度，用于把中心线轨迹膨胀成左右边界采样。
+  risk_map: # ESDF 风险图转换参数。
+    power: 1.5 # 风险图幂次变换，>1 会强调高风险区域，默认1.0。
+  save_first_debug: false # 在线默认关闭首帧 ESDF 调试面板，避免可选可视化后端影响实时运行。
+  debug_goal_heading_deg: 0.0 # 仅调试面板兼容字段；no_goal 主流程不使用目标。
+  debug_goal_distance_m: 999.0 # 仅调试面板兼容字段；no_goal 主流程不使用目标。
+  panel_width: 1600 # 调试拼图总宽度参考值。
+  panel_height: 1200 # 调试拼图总高度参考值。
+  subplot_width: 960 # 单张子图参考宽度。
+  subplot_height: 720 # 单张子图参考高度。
+  debug_save_first_esdf: false # 是否保存首帧 ESDF / risk map 调试产物。
+  debug_dirname: guidance_debug # 首帧 guidance 可视化输出子目录名。
+  output_dir: "" # 运行时由入口脚本自动写入当前输出目录。
+  navigation: # 扩散 guidance 只需要 ESDF 建图和 risk map 采样，保留轻量的 ESDF 几何范围配置。
+    rule: polar_esdf # 当前启用的 ESDF 几何规则。
+    polar_esdf:
+      goal_tolerance_m: 0.4 # 仅目标导航扩展使用。
+
+omniguard: # real_navigation 仓库路径配置。
+  repo_root: ${REAL_NAVIGATION_ROOT} # real_navigation 根目录。
+
+model: # 模型运行时公共设置。
+  camera: # 相机信息设置。
+    use_ros_camera_info: true # 是否等待并使用 ROS CameraInfo。

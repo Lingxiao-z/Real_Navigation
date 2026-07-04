@@ -1,0 +1,61 @@
+esdf:
+  config_path: ${DEPLOYMENT_ROOT}/config/esdf_guidance.yaml
+  auto_runtime_grid: true
+  runtime_range_percentile: 100.0
+  runtime_range_scale: 1.05
+  runtime_range_min_m: 8.0
+  runtime_range_max_m: 20.0
+  runtime_grid_margin_m: 0.5
+  radar_axis_percentile: 100.0
+  radar_axis_scale: 1.05
+  radar_axis_min_m: 5.0
+  esdf_color_percentile: 98.0
+
+output:
+  save_subplots: true
+  save_subplot_pdf: false
+  dpi: 160
+  subplot_width: 960
+  subplot_height: 720
+  first_debug_width: 1800
+  first_debug_tile_height: 620
+
+traversability:
+  traversable_distance_m: 0.7
+  probability_threshold: 0.5
+  overlay_distance_percentile: 95.0
+  distance_axis_percentile: 100.0
+  distance_axis_scale: 1.05
+  distance_axis_min_m: 5.0
+  distance_axis_max_m: 0.0
+  projection_tolerance_m: 1.0
+  projection_line_width_px: 10
+  projection_mode: original
+  projection_ground_height_tolerance_m: 0.2
+  projection_min_distance_m: 8.0
+  projection_use_ground_plane: false
+  projection_save_ground_intermediates: false
+  projection_ground_min_points: 100
+  projection_ground_reuse_cache: true
+  projection_ground_fit_mask_key: ground_raw
+  projection_sam3_model_path: ${REAL_NAVIGATION_ROOT}/checkpoints/sam3.pt
+  projection_sam3_device: cuda
+  projection_sam3_conf: 0.25
+  projection_ground_prompts: [ground, floor, road]
+  projection_obstacle_prompts: [obstacle, object, wall, barrier, pole, person, car]
+
+depth:
+  enabled: false
+  save_npz: false
+  save_visualization: false
+  colorbar_pad: 0.02
+  colorbar_fraction: 0.045
+
+first_esdf_debug:
+  enabled: false
+  columns: 1
+  include:
+    - input
+    - traversability_360bins
+    - traversability_overlay
+    - esdf_maps

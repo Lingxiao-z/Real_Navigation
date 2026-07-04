@@ -1,0 +1,65 @@
+baseline: # real_navigation 规则式探索算法默认参数；主流程不依赖世界坐标。
+  model_key: omniguard # 规则式 OmniGuard 不加载扩散模型，该字段仅用于统一记录。
+  use_guide: false # 规则式 OmniGuard 直接输出速度，不启用扩散 guidance。
+  device: auto # 推理设备，auto 表示自动选择。
+  radius: 4 # 保留字段；无目标规则式探索不使用。
+  close_threshold: 3.0 # 保留字段，兼容统一 baseline 配置结构。
+  num_samples: 1 # 规则式控制不采样扩散轨迹，保留为统一字段。
+  waypoint_index: 0 # 规则式控制不使用 waypoint，保留为统一字段。
+  scale: 1.0 # 规则式控制不使用扩散轨迹缩放，保留为统一字段。
+  command_hold_sec: null # 速度命令有效期；null/<=0 表示一直保持到下一次 policy.step() 发布新动作。
+  conda_env: OmniGuard # 推荐运行环境。
+
+omniguard_rule: # 无目标规则式 ESDF 探索控制配置。
+  esdf_config_path: ${DEPLOYMENT_ROOT}/config/esdf_guidance.yaml # 共用 ESDF / traversability 配置文件。
+  visualization_config_path: ${DEPLOYMENT_ROOT}/config/omniguard_visualization.yaml # 本目录内可视化链路配置文件。
+  no_goal_heading_deg: 0.0 # 兼容旧接口；无目标主流程不使用目标朝向打分。
+  no_goal_distance_m: 999.0 # 兼容旧接口；无目标主流程不会用它判定到达或停车。
+  debug_save_first_esdf: false # 在线默认关闭首帧 ESDF 调试图，避免可选可视化后端影响实时运行。
+  debug_save_first_rule: false # 在线默认关闭首帧规则避障调试图；排查时可在配置或命令行打开。
+  debug_dirname: guidance_debug # 首帧 ESDF 可视化输出子目录名。
+  debug_filename: first_esdf_debug.png # 首帧 ESDF 可视化文件名。
+  debug_rule_filename: first_rule_avoidance_debug.png # 首帧规则避障可视化文件名。
+  output_dir: "" # 运行时由入口脚本自动写入当前输出目录。
+  navigation: # 基于极坐标 ESDF 的规则避障参数。
+    rule: polar_esdf # 当前启用的导航规则名称。
+    polar_esdf: # polar_esdf 规则具体参数。
+      candidate_angle_min_deg: -60.0 # 固定 heading 候选角的下界，在线会与真实可观测扇区取交集。
+      candidate_angle_max_deg: 60.0 # 固定 heading 候选角的上界，在线会与真实可观测扇区取交集。
+      candidate_angle_step_deg: 5.0 # 固定 heading 候选角步长。
+      rollout_length: 1.5 # 每条候选轨迹的前向长度。
+      rollout_num_points: 10 # 每条候选轨迹的采样点数。
+      rollout_ignore_near_distance_m: 0.3 # 近距离采样在统计时忽略的最小距离；代码会保证不小于 robot_radius + safety_margin，避免窄视场尖端 unknown 触发假停车。
+      observed_sector_margin_deg: 5.0 # 候选角落在真实可观测扇区边缘时预留的安全余量。
+      no_goal_safety_only: true # 主流程：没有任何目标，只按视野内候选路径安全性选择方向。
+      w_no_goal_min_esdf: 1.2 # 无目标探索中最小 ESDF clearance 的权重。
+      w_no_goal_mean_esdf: 0.8 # 无目标探索中平均 ESDF clearance 的权重。
+      w_no_goal_observed_fraction: 0.2 # 候选路径落在已观测区域内的奖励权重。
+      enable_pano_goal_align: true # 仅 point-goal 扩展使用；无目标主流程不会触发。
+      pano_align_min_visible_width_deg: 80.0 # 仅 point-goal 扩展使用。
+      enable_known_goal_align: true # 仅 point-goal 扩展使用。
+      goal_trackable_margin_deg: 0.0 # 仅 point-goal 扩展使用。
+      phi_safe: 0.6 # 认为足够安全的最小 ESDF 距离。
+      w_goal: 1.6 # 仅 point-goal 扩展使用的目标方向权重。
+      w_collision: 1.8 # point-goal 扩展中的碰撞惩罚权重。
+      use_goal_alignment: true # 仅 point-goal 扩展使用。
+      w_goal_alignment: 1.0 # 仅 point-goal 扩展使用。
+      use_esdf_min: true # point-goal 扩展中的最小 ESDF 惩罚开关。
+      w_esdf_min: 1.0 # point-goal 扩展中的最小 ESDF 惩罚缩放。
+      w_turn_change: 0.2 # 与上一帧转向差异的惩罚权重。
+      k_omega: 1.5 # 角速度控制增益。
+      max_linear_speed: 0.4 # 最大线速度；算法层运行时会同步为场景 control.max_v。
+      min_linear_speed: 0.0 # 最小线速度。
+      max_angular_speed: 0.3 # 最大角速度；算法层运行时会同步为场景 control.max_w。
+      phi_stop: 0.08 # 安全距离低于该值时停车，默认0.15。
+      phi_slow: 0.25 # 安全距离低于该值时减速，默认0.55。
+      speed_clearance_mean_weight: 0.7 # 用于速度调节的 mean clearance 权重，默认0.5。
+      min_turn_speed_scale: 0.80 # 大转弯时线速度保底缩放，默认0.65。
+      goal_tolerance_m: 0.4 # 仅 point-goal 扩展使用；无目标探索不判定 goal reached。
+
+omniguard: # real_navigation 仓库路径配置。
+  repo_root: ${REAL_NAVIGATION_ROOT} # real_navigation 根目录。
+
+model: # 模型运行时公共设置。
+  camera: # 相机信息设置。
+    use_ros_camera_info: true # 是否等待并使用 ROS CameraInfo。
