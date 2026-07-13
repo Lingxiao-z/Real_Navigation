@@ -64,9 +64,10 @@ controllers: # 共用雷达解析、Occupancy Grid 和 ESDF 计算配置。
     grid_y_max: 4.0 # 占据图/ESDF 网格左右方向最大 y。
     grid_resolution: 0.1 # 占据图/ESDF 网格分辨率。
     free_space_fill_radius_cells: 0 # 自由空间填充膨胀半径；增大会让 free 区域更满。
-    robot_radius: 0.3 # 机器人半径；减小它会直接缩小占据图中的占据面积。
+    robot_radius: 0.35 # 机器人半径；减小它会直接缩小占据图中的占据面积。
     # robot_radius: 0.2 
-    safety_margin: 0.06 # 额外安全边界；减小它也会缩小占据图中的占据面积。
+    safety_margin: 0.15 # 额外安全边界；减小它也会缩小占据图中的占据面积。
+    # safety_margin: 0.06
     unknown_as_occupied: true # 未观测区域是否按占据处理。
     unknown_penalty_dist_m: 0.35 # 未观测区域不按占据时施加的最小 ESDF 惩罚。
     esdf_max_dist: 2.5 # ESDF 距离上限。

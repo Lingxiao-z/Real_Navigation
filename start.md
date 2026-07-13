@@ -133,7 +133,7 @@ python run_rule_avoidance.py --ros1 \
   --camera-info-topic /rgb/camera_info \
   --cmd-vel-topic /cmd_vel \
   --status-topic /omniguard/status \
-  --rate-hz 4 \
+  --rate-hz 10 \
   --device auto \
   --save-first-debug \
   --output-dir /home/rapidlab/project/real_navigation/outputs
