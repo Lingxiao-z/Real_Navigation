@@ -862,9 +862,17 @@ class UpstreamTraversabilityInference:
         combined_distance, exist_logit, raw_distance = self.model(image_tensor, azimuth_tensor)
         latency_ms = (time.perf_counter() - start) * 1000.0
 
-        combined_np = combined_distance[0].detach().cpu().numpy().astype(np.float32)
-        raw_np = raw_distance[0].detach().cpu().numpy().astype(np.float32)
-        logit_np = exist_logit[0].detach().cpu().numpy().astype(np.float32)
+        outputs_np = torch.stack(
+            (
+                combined_distance[0],
+                raw_distance[0],
+                exist_logit[0],
+            ),
+            dim=0,
+        ).detach().cpu().numpy().astype(np.float32)
+        combined_np = outputs_np[0]
+        raw_np = outputs_np[1]
+        logit_np = outputs_np[2]
         exist_probability = 1.0 / (1.0 + np.exp(-logit_np))
         effective = self.apply_exist_usage(combined_np, raw_np, exist_probability)
         observed_cache_key = (cache_key, int(effective.shape[0]))

@@ -40,6 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cmd-vel-topic", default="/cmd_vel", help="ROS1 geometry_msgs/Twist output topic.")
     parser.add_argument("--status-topic", default="/omniguard/status", help="ROS1 JSON status output topic.")
     parser.add_argument("--rate-hz", type=float, default=10.0, help="ROS1 control loop rate.")
+    parser.add_argument(
+        "--status-hz",
+        type=float,
+        default=2.0,
+        help="ROS1 status JSON publish rate. Use 0 to disable status output; cmd_vel still publishes every loop.",
+    )
     return parser
 
 
@@ -68,6 +74,7 @@ def main() -> int:
         ),
         rate_hz=float(args.rate_hz),
         subscribe_odometry=subscribe_odometry,
+        status_publish_hz=float(args.status_hz),
     )
     node.spin()
     return 0

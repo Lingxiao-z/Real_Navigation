@@ -265,7 +265,7 @@ class DiffusionGuidanceRuntime:
         *,
         camera_info: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        self.pathguide.get_cost_map_via_esdf(_as_pil_rgb(image), camera_info=camera_info)
+        self.pathguide.get_cost_map_via_esdf(image, camera_info=camera_info)
         risk_map = self.pathguide.latest_risk_map
         esdf_grid = self.pathguide.latest_esdf_grid_m
         return {

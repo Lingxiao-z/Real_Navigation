@@ -29,6 +29,7 @@ _OCCUPANCY_UNKNOWN = np.int8(-1)
 _OCCUPANCY_FREE = np.int8(0)
 _OCCUPANCY_OCCUPIED = np.int8(1)
 _POLAR_ESDF_BASE_RULE = "polar_esdf"
+_DILATION_KERNEL_CACHE: dict[int, np.ndarray] = {}
 POLAR_ESDF_RULE_OVERRIDES: dict[str, dict[str, float | bool]] = {
     "polar_esdf": {},
     "polar_esdf_wo_esdf_min": {
@@ -185,18 +186,28 @@ def _build_inflation_offsets(radius_cells: int) -> list[tuple[int, int]]:
     return offsets
 
 
+def _dilation_kernel(radius_cells: int) -> np.ndarray:
+    cached = _DILATION_KERNEL_CACHE.get(radius_cells)
+    if cached is not None:
+        return cached
+    diameter = radius_cells * 2 + 1
+    kernel = np.zeros((diameter, diameter), dtype=np.uint8)
+    center = radius_cells
+    for d_row, d_col in _build_inflation_offsets(radius_cells):
+        kernel[center + d_row, center + d_col] = 1
+    _DILATION_KERNEL_CACHE[radius_cells] = kernel
+    return kernel
+
+
 def _dilate_binary_mask(mask: np.ndarray, radius_cells: int) -> np.ndarray:
     if radius_cells <= 0 or not np.any(mask):
         return mask.astype(bool, copy=True)
-    dilated = np.zeros_like(mask, dtype=bool)
-    offsets = _build_inflation_offsets(radius_cells)
-    for row, col in np.argwhere(mask):
-        for d_row, d_col in offsets:
-            n_row = int(row + d_row)
-            n_col = int(col + d_col)
-            if 0 <= n_row < mask.shape[0] and 0 <= n_col < mask.shape[1]:
-                dilated[n_row, n_col] = True
-    return dilated
+    dilated = cv2.dilate(
+        mask.astype(np.uint8, copy=False),
+        _dilation_kernel(radius_cells),
+        iterations=1,
+    )
+    return dilated.astype(bool, copy=False)
 
 
 def _resolve_observed_angle_mask(
@@ -293,6 +304,13 @@ def _nearest_esdf_samples(
     return values
 
 
+def _model_angles_rad_to_bins(angles_rad: np.ndarray, num_angles: int) -> np.ndarray:
+    angles = np.asarray(angles_rad, dtype=np.float64)
+    wrapped_rad = (angles + np.pi) % (2.0 * np.pi) - np.pi
+    wrapped_deg = (np.rad2deg(wrapped_rad) + 180.0) % 360.0 - 180.0
+    return (np.rint(wrapped_deg).astype(np.int32) + (num_angles // 2)) % num_angles
+
+
 class PolarEsdfController:
     def __init__(self, config: dict[str, Any]) -> None:
         self.navigation_config = config
@@ -303,12 +321,78 @@ class PolarEsdfController:
                 "Polar ESDF config is missing geometry keys "
                 f"{missing}. Check deployment/config/esdf_guidance.yaml controllers.esdf indentation."
             )
+        self._grid_spec = GridSpec(
+            x_min_m=float(self.rule_config["grid_x_min"]),
+            x_max_m=float(self.rule_config["grid_x_max"]),
+            y_min_m=float(self.rule_config["grid_y_min"]),
+            y_max_m=float(self.rule_config["grid_y_max"]),
+            resolution_m=float(self.rule_config["grid_resolution"]),
+        )
+        self._angles_rad_cache: dict[int, np.ndarray] = {}
+        self._candidate_rollout_cache_key: tuple[float, float, float, float, int] | None = None
+        self._candidate_rollout_cache: tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            int | None,
+        ] | None = None
         self._prev_ema_distances_m: np.ndarray | None = None
         self._prev_best_theta_rad: float = 0.0
         self._state = "polar_esdf"
         self._recovery_active = False
         self._recovery_turn_direction = 1.0
         self._recovery_steps_since_switch = 0
+
+    def _angles_rad(self, num_angles: int) -> np.ndarray:
+        cached = self._angles_rad_cache.get(num_angles)
+        if cached is not None:
+            return cached
+        angles_rad = np.deg2rad(signed_model_degrees(num_angles)).astype(np.float32)
+        self._angles_rad_cache[num_angles] = angles_rad
+        return angles_rad
+
+    def _candidate_rollout_data(
+        self,
+        *,
+        candidate_min_deg: float,
+        candidate_max_deg: float,
+        candidate_step_deg: float,
+        rollout_length: float,
+        rollout_num_points: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int | None]:
+        key = (
+            float(candidate_min_deg),
+            float(candidate_max_deg),
+            float(candidate_step_deg),
+            float(rollout_length),
+            int(rollout_num_points),
+        )
+        if self._candidate_rollout_cache_key == key and self._candidate_rollout_cache is not None:
+            return self._candidate_rollout_cache
+
+        candidate_angles_deg = np.arange(
+            candidate_min_deg,
+            candidate_max_deg + 0.5 * candidate_step_deg,
+            candidate_step_deg,
+            dtype=np.float32,
+        )
+        candidate_angles_rad = np.deg2rad(candidate_angles_deg).astype(np.float32)
+        rollout_distance = np.linspace(0.0, rollout_length, rollout_num_points, dtype=np.float32)
+        rollout_points = np.empty((candidate_angles_rad.shape[0], rollout_num_points, 2), dtype=np.float32)
+        rollout_points[:, :, 0] = rollout_distance[None, :] * np.cos(candidate_angles_rad)[:, None]
+        rollout_points[:, :, 1] = rollout_distance[None, :] * (-np.sin(candidate_angles_rad))[:, None]
+        rollout_distances = np.broadcast_to(rollout_distance[None, :], (candidate_angles_rad.shape[0], rollout_num_points))
+        front_index = int(np.argmin(np.abs(candidate_angles_rad))) if candidate_angles_rad.size > 0 else None
+        self._candidate_rollout_cache_key = key
+        self._candidate_rollout_cache = (
+            candidate_angles_deg,
+            candidate_angles_rad,
+            rollout_points,
+            rollout_distances,
+            front_index,
+        )
+        return self._candidate_rollout_cache
 
     def preprocess_distances(
         self,
@@ -364,13 +448,7 @@ class PolarEsdfController:
 
     def build_local_occupancy(self, processed: ProcessedDistances) -> OccupancyResult:
         cfg = self.rule_config
-        grid_spec = GridSpec(
-            x_min_m=float(cfg["grid_x_min"]),
-            x_max_m=float(cfg["grid_x_max"]),
-            y_min_m=float(cfg["grid_y_min"]),
-            y_max_m=float(cfg["grid_y_max"]),
-            resolution_m=float(cfg["grid_resolution"]),
-        )
+        grid_spec = self._grid_spec
         occupancy = np.full((grid_spec.height, grid_spec.width), _OCCUPANCY_UNKNOWN, dtype=np.int8)
         free_mask = np.zeros_like(occupancy, dtype=bool)
         observed_grid_mask = np.zeros_like(occupancy, dtype=bool)
@@ -378,7 +456,7 @@ class PolarEsdfController:
         boundary_points: list[tuple[float, float]] = []
         ray_endpoints_local: list[tuple[float, float] | None] = []
         ray_step_m = max(grid_spec.resolution_m * 0.5, 0.02)
-        angles_rad = np.deg2rad(signed_model_degrees(processed.smoothed_distance_m.shape[0]))
+        angles_rad = self._angles_rad(processed.smoothed_distance_m.shape[0])
 
         for angle_rad, distance_m, is_observed, is_hit in zip(
             angles_rad,
@@ -573,10 +651,7 @@ class PolarEsdfController:
             return np.ones(candidate_angles_rad.shape, dtype=bool)
         num_angles = int(mask.shape[0])
         margin_bins = max(0, int(math.ceil(float(margin_deg) * float(num_angles) / 360.0)))
-        candidate_bins = np.asarray(
-            [model_angle_rad_to_bin(float(angle), num_angles) for angle in candidate_angles_rad],
-            dtype=np.int32,
-        )
+        candidate_bins = _model_angles_rad_to_bins(candidate_angles_rad, num_angles)
         valid = np.ones(candidate_bins.shape, dtype=bool)
         for offset in range(-margin_bins, margin_bins + 1):
             valid &= mask[(candidate_bins + offset) % num_angles]
@@ -595,10 +670,7 @@ class PolarEsdfController:
             return 1.0
         headings = -np.arctan2(rollout[valid, 1], rollout[valid, 0])
         num_angles = int(observed_angle_mask.shape[0])
-        bins = np.asarray(
-            [model_angle_rad_to_bin(float(angle), num_angles) for angle in headings],
-            dtype=np.int32,
-        )
+        bins = _model_angles_rad_to_bins(headings, num_angles)
         return float(np.mean(observed_angle_mask[bins]))
 
     def score_candidate_directions(
@@ -630,7 +702,6 @@ class PolarEsdfController:
         )
         rollout_length = float(cfg.get("rollout_length", 1.5))
         rollout_num_points = max(2, int(cfg.get("rollout_num_points", 10)))
-        rollout_distance = np.linspace(0.0, rollout_length, rollout_num_points, dtype=np.float32)
         candidate_min_deg = float(cfg.get("candidate_angle_min_deg", -60.0))
         candidate_max_deg = float(cfg.get("candidate_angle_max_deg", 60.0))
         candidate_step_deg = max(1e-3, float(cfg.get("candidate_angle_step_deg", 5.0)))
@@ -678,20 +749,24 @@ class PolarEsdfController:
         )
         align_goal_active = bool(pano_goal_align_active or known_goal_align_active)
         goal_trackable = bool(goal_visible and goal_in_reachable_sector)
-        candidate_angles_deg = np.arange(
-            candidate_min_deg,
-            candidate_max_deg + 0.5 * candidate_step_deg,
-            candidate_step_deg,
-            dtype=np.float32,
+        (
+            _candidate_angles_deg,
+            candidate_angles_rad,
+            rollout_points_array,
+            rollout_distances,
+            front_index,
+        ) = self._candidate_rollout_data(
+            candidate_min_deg=candidate_min_deg,
+            candidate_max_deg=candidate_max_deg,
+            candidate_step_deg=candidate_step_deg,
+            rollout_length=rollout_length,
+            rollout_num_points=rollout_num_points,
         )
-        candidate_angles_rad = np.deg2rad(candidate_angles_deg).astype(np.float32)
         candidate_valid_mask = self._candidate_observed_mask(
             candidate_angles_rad=candidate_angles_rad,
             observed_angle_mask=observed_mask,
             margin_deg=observed_margin_deg,
         )
-
-        front_index = int(np.argmin(np.abs(candidate_angles_rad))) if candidate_angles_rad.size > 0 else None
 
         scores_list: list[float] = []
         mean_esdf_list: list[float] = []
@@ -713,21 +788,15 @@ class PolarEsdfController:
         clearance_scale = max(float(cfg.get("esdf_max_dist", phi_safe)), phi_safe, 1e-6)
         prev_theta_rad = float(self._prev_best_theta_rad)
 
-        for angle_rad, is_valid in zip(candidate_angles_rad, candidate_valid_mask):
-            points = np.stack(
-                [
-                    rollout_distance * math.cos(float(angle_rad)),
-                    rollout_distance * (-math.sin(float(angle_rad))),
-                ],
-                axis=1,
-            ).astype(np.float32)
+        for candidate_index, (angle_rad, is_valid) in enumerate(zip(candidate_angles_rad, candidate_valid_mask)):
+            points = rollout_points_array[candidate_index]
             phi_samples = _nearest_esdf_samples(
                 esdf_grid_m=esdf_grid_m,
                 grid_spec=grid_spec,
                 x_samples_m=points[:, 0],
                 y_samples_m=points[:, 1],
             )
-            distances = np.linalg.norm(points, axis=1)
+            distances = rollout_distances[candidate_index]
             aggregate_mask = distances >= ignore_near_distance_m
             phi_eval = phi_samples[aggregate_mask] if np.any(aggregate_mask) else phi_samples
             mean_phi = float(np.mean(phi_eval))

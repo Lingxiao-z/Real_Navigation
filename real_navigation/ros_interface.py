@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -104,6 +105,15 @@ def twist_from_command(command: VelocityCommand) -> Any:
     return twist
 
 
+def _status_publish_period(status_publish_hz: float | None) -> float | None:
+    if status_publish_hz is None:
+        return 0.0
+    value = float(status_publish_hz)
+    if value <= 0.0:
+        return None
+    return 1.0 / max(value, 1e-6)
+
+
 def yaw_from_quat_xyzw(x: float, y: float, z: float, w: float) -> float:
     siny_cosp = 2.0 * (w * z + x * y)
     cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
@@ -143,6 +153,7 @@ class Ros1RuleAvoidanceNode:
         goal_distance_m: float = 999.0,
         point_goal_active: bool = False,
         rate_hz: float = 10.0,
+        status_publish_hz: float | None = 2.0,
     ) -> None:
         try:
             import rospy
@@ -161,6 +172,8 @@ class Ros1RuleAvoidanceNode:
         self.goal_distance_m = float(goal_distance_m)
         self.point_goal_active = bool(point_goal_active)
         self.rate_hz = float(rate_hz)
+        self._status_publish_period_sec = _status_publish_period(status_publish_hz)
+        self._last_status_publish_time = -math.inf
         self._lock = threading.Lock()
         self._image: np.ndarray | None = None
         self._camera_info: dict[str, Any] | None = None
@@ -213,10 +226,13 @@ class Ros1RuleAvoidanceNode:
             self.rospy.logwarn("OmniGuard CameraInfo decode failed: %s", exc)
             return
         with self._lock:
-            self._camera_info = camera_info
+            camera_info_changed = self._camera_info != camera_info
+            if camera_info_changed:
+                self._camera_info = camera_info
             log_first = not self._first_camera_info_logged
             self._first_camera_info_logged = True
-        self.runtime.set_camera_info(camera_info)
+        if camera_info_changed:
+            self.runtime.set_camera_info(camera_info)
         if log_first:
             _trace(
                 "received first CameraInfo "
@@ -227,18 +243,27 @@ class Ros1RuleAvoidanceNode:
                 f"model={camera_info['distortion_model']}"
             )
 
-    def _snapshot(self) -> tuple[int, np.ndarray | None, dict[str, Any] | None]:
+    def _snapshot(self) -> tuple[int, np.ndarray | None, bool]:
         with self._lock:
             image = self._image
-            camera_info = None if self._camera_info is None else dict(self._camera_info)
-            return self._frame_id, image, camera_info
+            return self._frame_id, image, self._camera_info is not None
+
+    def _should_publish_status(self, now: float) -> bool:
+        if self._status_publish_period_sec is None:
+            return False
+        if self._status_publish_period_sec <= 0.0:
+            return True
+        if now - self._last_status_publish_time < self._status_publish_period_sec:
+            return False
+        self._last_status_publish_time = now
+        return True
 
     def spin(self) -> None:
         _trace(f"spin loop started rate_hz={self.rate_hz}")
         rate = self.rospy.Rate(max(self.rate_hz, 1e-3))
         last_frame_id = -1
         while not self.rospy.is_shutdown():
-            frame_id, image, camera_info = self._snapshot()
+            frame_id, image, has_camera_info = self._snapshot()
             if image is None:
                 now = time.perf_counter()
                 if now - self._last_wait_image_log_time >= 2.0:
@@ -265,7 +290,7 @@ class Ros1RuleAvoidanceNode:
             if trace_this_frame:
                 _trace(
                     "computing rule avoidance "
-                    f"frame_id={frame_id} camera_info={'yes' if camera_info is not None else 'no'}"
+                    f"frame_id={frame_id} camera_info={'yes' if has_camera_info else 'no'}"
                 )
             start = time.perf_counter()
             try:
@@ -273,24 +298,27 @@ class Ros1RuleAvoidanceNode:
                     image,
                     goal_heading_rad=self.goal_heading_rad,
                     goal_distance_m=self.goal_distance_m,
-                    camera_info=camera_info,
+                    camera_info=None,
                     point_goal_active=self.point_goal_active,
                 )
             except Exception as exc:
                 self.rospy.logerr("OmniGuard rule avoidance failed: %s", exc)
                 rate.sleep()
                 continue
-            metadata = decision.to_dict()
-            metadata["ros_frame_id"] = int(frame_id)
-            metadata["ros_loop_sec"] = float(time.perf_counter() - start)
+            loop_sec = float(time.perf_counter() - start)
             self._cmd_vel_pub.publish(twist_from_command(decision.command))
-            self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
+            now = time.perf_counter()
+            if self._should_publish_status(now):
+                metadata = decision.to_dict()
+                metadata["ros_frame_id"] = int(frame_id)
+                metadata["ros_loop_sec"] = loop_sec
+                self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
             if trace_this_frame:
                 _trace(
                     "published command "
                     f"linear={decision.command.linear_x_mps:.3f} "
                     f"angular={decision.command.angular_z_rps:.3f} "
-                    f"loop_sec={metadata['ros_loop_sec']:.3f}"
+                    f"loop_sec={loop_sec:.3f}"
                 )
             rate.sleep()
 
@@ -305,6 +333,7 @@ class Ros1DiffusionPolicyNode:
         topics: RosTopicConfig = RosTopicConfig(),
         rate_hz: float = 10.0,
         subscribe_odometry: bool = True,
+        status_publish_hz: float | None = 2.0,
     ) -> None:
         try:
             import rospy
@@ -320,6 +349,8 @@ class Ros1DiffusionPolicyNode:
         self.runtime = runtime
         self.topics = topics
         self.rate_hz = float(rate_hz)
+        self._status_publish_period_sec = _status_publish_period(status_publish_hz)
+        self._last_status_publish_time = -math.inf
         self._lock = threading.Lock()
         self._image: np.ndarray | None = None
         self._camera_info: dict[str, Any] | None = None
@@ -358,8 +389,11 @@ class Ros1DiffusionPolicyNode:
             self.rospy.logwarn("OmniGuard diffusion CameraInfo decode failed: %s", exc)
             return
         with self._lock:
-            self._camera_info = camera_info
-        self.runtime.set_camera_info(camera_info)
+            camera_info_changed = self._camera_info != camera_info
+            if camera_info_changed:
+                self._camera_info = camera_info
+        if camera_info_changed:
+            self.runtime.set_camera_info(camera_info)
 
     def _odometry_callback(self, message: Any) -> None:
         try:
@@ -370,34 +404,45 @@ class Ros1DiffusionPolicyNode:
         with self._lock:
             self._pose = pose
 
-    def _snapshot(self) -> tuple[int, np.ndarray | None, dict[str, Any] | None, dict[str, float] | None]:
+    def _snapshot(self) -> tuple[int, np.ndarray | None, dict[str, float] | None]:
         with self._lock:
             image = self._image
-            camera_info = None if self._camera_info is None else dict(self._camera_info)
             pose = None if self._pose is None else dict(self._pose)
-            return self._frame_id, image, camera_info, pose
+            return self._frame_id, image, pose
+
+    def _should_publish_status(self, now: float) -> bool:
+        if self._status_publish_period_sec is None:
+            return False
+        if self._status_publish_period_sec <= 0.0:
+            return True
+        if now - self._last_status_publish_time < self._status_publish_period_sec:
+            return False
+        self._last_status_publish_time = now
+        return True
 
     def spin(self) -> None:
         rate = self.rospy.Rate(max(self.rate_hz, 1e-3))
         last_frame_id = -1
         while not self.rospy.is_shutdown():
-            frame_id, image, camera_info, pose = self._snapshot()
+            frame_id, image, pose = self._snapshot()
             if image is None or frame_id == last_frame_id:
                 rate.sleep()
                 continue
             last_frame_id = frame_id
             start = time.perf_counter()
             try:
-                self.runtime.set_camera_info(camera_info)
                 self.runtime.append_observation(image, frame_id=frame_id)
                 decision = self.runtime.step(pose=pose)
             except Exception as exc:
                 self.rospy.logerr("OmniGuard diffusion policy failed: %s", exc)
                 rate.sleep()
                 continue
-            metadata = decision.to_dict()
-            metadata["ros_frame_id"] = int(frame_id)
-            metadata["ros_loop_sec"] = float(time.perf_counter() - start)
+            loop_sec = float(time.perf_counter() - start)
             self._cmd_vel_pub.publish(twist_from_command(decision.command))
-            self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
+            now = time.perf_counter()
+            if self._should_publish_status(now):
+                metadata = decision.to_dict()
+                metadata["ros_frame_id"] = int(frame_id)
+                metadata["ros_loop_sec"] = loop_sec
+                self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
             rate.sleep()

@@ -83,12 +83,15 @@ class DiffusionNavigationRuntime:
 
         self.context_size = int(self.model_params["context_size"])
         self.context_queue: deque[Any] = deque(maxlen=self.context_size + 1)
+        self.context_tensor_queue: deque[Any] = deque(maxlen=self.context_size + 1)
         self.topomap_positions: np.ndarray | None = None
         self.topomap: list[Any] = []
+        self.topomap_tensors: list[Any] = []
         self.closest_node = -1
         self.goal_node = -1
         if self.use_goal_image:
             self.topomap = self._load_topomap_images(Path(str(task_cfg["topomap_dir"])).expanduser())
+            self.topomap_tensors = [self._transform_single_image(image) for image in self.topomap]
             self.closest_node = int(task_cfg.get("init_node", 0))
             goal_node = int(task_cfg.get("goal_node", -1))
             self.goal_node = len(self.topomap) - 1 if goal_node < 0 else goal_node
@@ -218,6 +221,13 @@ class DiffusionNavigationRuntime:
             raise FileNotFoundError(f"topomap directory contains no images: {images_dir}")
         return [_as_pil_rgb(path) for path in filenames]
 
+    def _transform_single_image(self, image: Any) -> Any:
+        return self.utils_mod.transform_images(
+            image,
+            self.model_params["image_size"],
+            center_crop=False,
+        )
+
     def set_camera_info(self, camera_info: dict[str, Any] | None) -> None:
         self.runtime_camera_info = None if camera_info is None else dict(camera_info)
         if self.pathguide is not None:
@@ -227,12 +237,14 @@ class DiffusionNavigationRuntime:
         resolved_frame_id = self._frame_id + 1 if frame_id is None else int(frame_id)
         if resolved_frame_id == self._frame_id:
             return False
-        self.context_queue.append(_as_pil_rgb(image))
+        pil_image = _as_pil_rgb(image)
+        self.context_queue.append(pil_image)
+        self.context_tensor_queue.append(self._transform_single_image(pil_image))
         self._frame_id = resolved_frame_id
         return True
 
     def ready(self) -> bool:
-        return len(self.context_queue) > self.context_size
+        return len(self.context_queue) > self.context_size and len(self.context_tensor_queue) > self.context_size
 
     def _task_mode(self) -> str:
         if self.use_goal_image:
@@ -243,16 +255,11 @@ class DiffusionNavigationRuntime:
             return "target_free_diffusion_exploration"
         return self.goal_type or "target_free_diffusion_exploration"
 
-    def _build_target_free_condition(self, obs_images: Any) -> tuple[Any, dict[str, Any]]:
+    def _build_target_free_condition(self, obs_images: Any, goal_image: Any) -> tuple[Any, dict[str, Any]]:
         torch = self._torch
         goal_mask = torch.ones(1).long().to(self.device)
         # The NoMaD encoder requires a goal_img tensor, but input_goal_mask=1
         # tells the model to ignore it. No target image or world goal is used.
-        goal_image = self.utils_mod.transform_images(
-            self.context_queue[-1],
-            self.model_params["image_size"],
-            center_crop=False,
-        ).to(self.device)
         obsgoal_cond = self.model(
             "vision_encoder",
             obs_img=obs_images,
@@ -266,8 +273,8 @@ class DiffusionNavigationRuntime:
             "distance_score": None,
         }
 
-    def _build_point_goal_condition(self, obs_images: Any, pose: dict[str, float]) -> tuple[Any, dict[str, Any]]:
-        obs_cond, goal_meta = self._build_target_free_condition(obs_images)
+    def _build_point_goal_condition(self, obs_images: Any, goal_image: Any, pose: dict[str, float]) -> tuple[Any, dict[str, Any]]:
+        obs_cond, goal_meta = self._build_target_free_condition(obs_images, goal_image)
         if self.topomap_positions is None:
             raise RuntimeError("point_goal requires task.topomap_position_file.")
         point_goal_state = select_point_goal_state(
@@ -347,11 +354,8 @@ class DiffusionNavigationRuntime:
         t0 = time.perf_counter()
         torch = self._torch
         with torch.no_grad():
-            obs_images = self.utils_mod.transform_images(
-                list(self.context_queue),
-                self.model_params["image_size"],
-                center_crop=False,
-            )
+            obs_images = torch.cat(list(self.context_tensor_queue), dim=1).to(self.device)
+            latest_image_tensor = obs_images[:, -3:, :, :]
         if self.use_guide and self.pathguide is not None:
             self.pathguide.get_cost_map_via_esdf(self.context_queue[-1], camera_info=self.runtime_camera_info)
         traversability_latency_ms = (
@@ -360,17 +364,14 @@ class DiffusionNavigationRuntime:
             else float(self.pathguide.latest_model_output.latency_ms)
         )
 
-        obs_images = torch.split(obs_images, 3, dim=1)
-        obs_images = torch.cat(obs_images, dim=1).to(self.device)
         if self.use_goal_image:
             start = max(self.closest_node - self.radius, 0)
             end = min(self.closest_node + self.radius + 1, self.goal_node)
             mask = torch.zeros(1).long().to(self.device)
-            goal_images = [
-                self.utils_mod.transform_images(goal_img, self.model_params["image_size"], center_crop=False).to(self.device)
-                for goal_img in self.topomap[start : end + 1]
-            ]
-            goal_images = torch.concat(goal_images, dim=0)
+            goal_images = torch.cat(
+                [goal_tensor.to(self.device) for goal_tensor in self.topomap_tensors[start : end + 1]],
+                dim=0,
+            )
             obsgoal_cond = self.model(
                 "vision_encoder",
                 obs_img=obs_images.repeat(len(goal_images), 1, 1, 1),
@@ -394,12 +395,12 @@ class DiffusionNavigationRuntime:
             if self.is_point_goal:
                 if pose is None:
                     raise RuntimeError("point_goal requires the current odometry pose.")
-                obs_cond, goal_meta = self._build_point_goal_condition(obs_images, pose)
+                obs_cond, goal_meta = self._build_point_goal_condition(obs_images, latest_image_tensor, pose)
                 goal_vector_robot = goal_meta["goal_vector_robot"]
                 goal_world_distance_m = float(goal_meta["goal_world_distance_m"])
                 goal_position_world = goal_meta["goal_position_world"]
             else:
-                obs_cond, goal_meta = self._build_target_free_condition(obs_images)
+                obs_cond, goal_meta = self._build_target_free_condition(obs_images, latest_image_tensor)
                 goal_vector_robot = None
                 goal_world_distance_m = None
                 goal_position_world = None

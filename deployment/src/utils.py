@@ -21,6 +21,16 @@ try:
 except ModuleNotFoundError:
     Image = None
 
+_IMAGE_TRANSFORM = transforms.Compose(
+    [
+        transforms.ToTensor(),
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        ),
+    ]
+)
+
 
 def load_model(
     model_path: str,
@@ -137,15 +147,6 @@ def transform_images(
     image_size: List[int],
     center_crop: bool = False,
 ) -> torch.Tensor:
-    transform_type = transforms.Compose(
-        [
-            transforms.ToTensor(),
-            transforms.Normalize(
-                mean=[0.485, 0.456, 0.406],
-                std=[0.229, 0.224, 0.225],
-            ),
-        ]
-    )
     if not isinstance(pil_imgs, list):
         pil_imgs = [pil_imgs]
     transformed = []
@@ -157,7 +158,7 @@ def transform_images(
             else:
                 pil_img = TF.center_crop(pil_img, (int(w / IMAGE_ASPECT_RATIO), w))
         pil_img = pil_img.resize(image_size)
-        transformed.append(torch.unsqueeze(transform_type(pil_img), 0))
+        transformed.append(torch.unsqueeze(_IMAGE_TRANSFORM(pil_img), 0))
     return torch.cat(transformed, dim=1)
 
 
