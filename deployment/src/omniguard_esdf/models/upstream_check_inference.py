@@ -37,6 +37,15 @@ except ModuleNotFoundError as error:
 
 from .traversability import infer_architecture_from_checkpoint
 
+try:
+    from real_navigation.runtime_profiler import profile_block
+except ModuleNotFoundError:
+    from contextlib import contextmanager
+
+    @contextmanager
+    def profile_block(_name):
+        yield
+
 
 def _trace(message: str) -> None:
     print(f"[TRACE] upstream_check_inference: {message}", flush=True)
@@ -854,40 +863,44 @@ class UpstreamTraversabilityInference:
 
     @torch.inference_mode()
     def run(self, frame_bgr: np.ndarray, *, color_format: str = "bgr") -> ModelOutput:
-        image_tensor, azimuth_tensor, resize_hw, original_hw, camera_model, intrinsics, cache_key = self.preprocess(
-            frame_bgr,
-            color_format=color_format,
-        )
+        with profile_block("traversability.preprocess"):
+            image_tensor, azimuth_tensor, resize_hw, original_hw, camera_model, intrinsics, cache_key = self.preprocess(
+                frame_bgr,
+                color_format=color_format,
+            )
         start = time.perf_counter()
-        combined_distance, exist_logit, raw_distance = self.model(image_tensor, azimuth_tensor)
+        with profile_block("traversability.model_forward"):
+            combined_distance, exist_logit, raw_distance = self.model(image_tensor, azimuth_tensor)
         latency_ms = (time.perf_counter() - start) * 1000.0
 
-        outputs_np = torch.stack(
-            (
-                combined_distance[0],
-                raw_distance[0],
-                exist_logit[0],
-            ),
-            dim=0,
-        ).detach().cpu().numpy().astype(np.float32)
-        combined_np = outputs_np[0]
-        raw_np = outputs_np[1]
-        logit_np = outputs_np[2]
-        exist_probability = 1.0 / (1.0 + np.exp(-logit_np))
-        effective = self.apply_exist_usage(combined_np, raw_np, exist_probability)
+        with profile_block("traversability.output_postprocess"):
+            outputs_np = torch.stack(
+                (
+                    combined_distance[0],
+                    raw_distance[0],
+                    exist_logit[0],
+                ),
+                dim=0,
+            ).detach().cpu().numpy().astype(np.float32)
+            combined_np = outputs_np[0]
+            raw_np = outputs_np[1]
+            logit_np = outputs_np[2]
+            exist_probability = 1.0 / (1.0 + np.exp(-logit_np))
+            effective = self.apply_exist_usage(combined_np, raw_np, exist_probability)
         observed_cache_key = (cache_key, int(effective.shape[0]))
-        observed_angle_mask = (
-            self._observed_angle_mask_cache.get(observed_cache_key)
-            if self._azimuth_tensor_cache_enabled
-            else None
-        )
-        if observed_angle_mask is None:
-            observed_angle_mask = _observed_angle_mask_from_azimuth_tensor(
-                azimuth_tensor,
-                num_angles=int(effective.shape[0]),
-            ).astype(bool, copy=False)
-            if self._azimuth_tensor_cache_enabled:
-                self._observed_angle_mask_cache[observed_cache_key] = observed_angle_mask
+        with profile_block("traversability.observed_angle_mask"):
+            observed_angle_mask = (
+                self._observed_angle_mask_cache.get(observed_cache_key)
+                if self._azimuth_tensor_cache_enabled
+                else None
+            )
+            if observed_angle_mask is None:
+                observed_angle_mask = _observed_angle_mask_from_azimuth_tensor(
+                    azimuth_tensor,
+                    num_angles=int(effective.shape[0]),
+                ).astype(bool, copy=False)
+                if self._azimuth_tensor_cache_enabled:
+                    self._observed_angle_mask_cache[observed_cache_key] = observed_angle_mask
         return ModelOutput(
             image_tensor=image_tensor.detach(),
             azimuth_tensor=azimuth_tensor.detach(),

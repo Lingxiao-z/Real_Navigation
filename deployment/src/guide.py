@@ -21,6 +21,7 @@ from omniguard_esdf.visualization.snapshot_visualization import (
     apply_visualization_runtime_overrides,
     load_visualization_chain_config,
 )
+from real_navigation.runtime_profiler import profile_block
 
 
 def _trace(message: str) -> None:
@@ -319,26 +320,31 @@ class PathGuide:
     def get_cost_map_via_esdf(self, img, camera_info: dict[str, Any] | None = None) -> None:
         if camera_info is not None:
             self.set_runtime_camera_info(camera_info)
-        frame_rgb = self._frame_to_rgb(img)
-        output = self.inference.run(frame_rgb, color_format="rgb")
+        with profile_block("guidance.frame_to_rgb"):
+            frame_rgb = self._frame_to_rgb(img)
+        with profile_block("guidance.traversability_inference"):
+            output = self.inference.run(frame_rgb, color_format="rgb")
         self.latest_model_output = output
         goal_heading_rad = np.deg2rad(self.debug_goal_heading_deg)
-        radar_state = analyze_radar(
-            effective_distance_m=output.effective_distance_m,
-            raw_distance_m=output.raw_distance_m,
-            exist_probability=output.exist_probability,
-            config=self.runtime_config,
-            goal_angle_rad=float(goal_heading_rad),
-        )
-        geometry = self.controller.build_local_geometry(
-            radar_state,
-            observed_angle_mask=getattr(output, "observed_angle_mask", None),
-        )
+        with profile_block("guidance.radar_analysis"):
+            radar_state = analyze_radar(
+                effective_distance_m=output.effective_distance_m,
+                raw_distance_m=output.raw_distance_m,
+                exist_probability=output.exist_probability,
+                config=self.runtime_config,
+                goal_angle_rad=float(goal_heading_rad),
+            )
+        with profile_block("guidance.local_geometry"):
+            geometry = self.controller.build_local_geometry(
+                radar_state,
+                observed_angle_mask=getattr(output, "observed_angle_mask", None),
+            )
 
-        risk_map = self._build_guidance_risk_map(
-            esdf_grid_m=geometry.esdf_grid_m,
-            occupancy_grid=geometry.occupancy.occupancy_grid,
-        )
+        with profile_block("guidance.risk_map_build"):
+            risk_map = self._build_guidance_risk_map(
+                esdf_grid_m=geometry.esdf_grid_m,
+                occupancy_grid=geometry.occupancy.occupancy_grid,
+            )
         self.grid_mapper = _EsdfGridMapper(
             x_min_m=geometry.occupancy.grid_spec.x_min_m,
             x_max_m=geometry.occupancy.grid_spec.x_max_m,
@@ -347,14 +353,16 @@ class PathGuide:
         )
         self.latest_esdf_grid_m = geometry.esdf_grid_m.copy()
         self.latest_risk_map = risk_map.copy()
-        self.cost_map = torch.tensor(risk_map, dtype=torch.float32, device=self.device, requires_grad=False)
+        with profile_block("guidance.cost_map_tensor"):
+            self.cost_map = torch.tensor(risk_map, dtype=torch.float32, device=self.device, requires_grad=False)
 
         if not self._first_esdf_debug_saved and self.debug_save_first_esdf and self.debug_dir is not None:
-            self._save_first_esdf_debug(
-                frame_bgr=_rgb_to_bgr(frame_rgb),
-                output=output,
-                geometry=geometry,
-            )
+            with profile_block("guidance.first_debug_save"):
+                self._save_first_esdf_debug(
+                    frame_bgr=_rgb_to_bgr(frame_rgb),
+                    output=output,
+                    geometry=geometry,
+                )
 
     def _save_first_esdf_debug(
         self,
@@ -405,9 +413,11 @@ class PathGuide:
         trajs_in = trajs.detach().requires_grad_(True).to(self.device)
         if goal_pos is not None:
             goal_pos = torch.tensor(goal_pos).to(self.device)
-            goal_cost = self.goal_cost(trajs_in, goal_pos, scale_factor=scale_factor)
+            with profile_block("guidance.goal_cost_gradient"):
+                goal_cost = self.goal_cost(trajs_in, goal_pos, scale_factor=scale_factor)
             return goal_cost, None
-        collision_cost, cost_list = self.collision_cost(trajs_in, scale_factor=scale_factor)
+        with profile_block("guidance.collision_cost_gradient"):
+            collision_cost, cost_list = self.collision_cost(trajs_in, scale_factor=scale_factor)
         return collision_cost, cost_list
 
 
@@ -519,39 +529,44 @@ class RuleEsdfNavigator:
                 f"camera_info={'yes' if camera_info is not None else 'no'} "
                 f"point_goal_active={point_goal_active}"
             )
-        frame_rgb = self._frame_to_rgb(img)
+        with profile_block("rule.frame_to_rgb"):
+            frame_rgb = self._frame_to_rgb(img)
         if trace_this_frame:
             _trace(f"frame converted to RGB shape={frame_rgb.shape}")
-        output = self.inference.run(frame_rgb, color_format="rgb")
+        with profile_block("rule.traversability_inference"):
+            output = self.inference.run(frame_rgb, color_format="rgb")
         if trace_this_frame:
             _trace("traversability inference finished")
         self.latest_model_output = output
         if trace_this_frame:
             _trace("building radar state")
-        radar_state = analyze_radar(
-            effective_distance_m=output.effective_distance_m,
-            raw_distance_m=output.raw_distance_m,
-            exist_probability=output.exist_probability,
-            config=self.runtime_config,
-            goal_angle_rad=float(goal_heading_rad),
-        )
+        with profile_block("rule.radar_analysis"):
+            radar_state = analyze_radar(
+                effective_distance_m=output.effective_distance_m,
+                raw_distance_m=output.raw_distance_m,
+                exist_probability=output.exist_probability,
+                config=self.runtime_config,
+                goal_angle_rad=float(goal_heading_rad),
+            )
         if trace_this_frame:
             _trace("building local ESDF geometry")
-        geometry = self.controller.build_local_geometry(
-            radar_state,
-            observed_angle_mask=getattr(output, "observed_angle_mask", None),
-        )
+        with profile_block("rule.local_geometry"):
+            geometry = self.controller.build_local_geometry(
+                radar_state,
+                observed_angle_mask=getattr(output, "observed_angle_mask", None),
+            )
         if trace_this_frame:
             _trace("scoring candidate directions")
-        scoring = self.controller.score_candidate_directions(
-            esdf_grid_m=geometry.esdf_grid_m,
-            grid_spec=geometry.occupancy.grid_spec,
-            theta_goal_rad=float(goal_heading_rad),
-            observed_angle_mask=geometry.processed.observed_angle_mask,
-            processed=geometry.processed,
-            goal_distance_m=float(goal_distance_m),
-            point_goal_active=bool(point_goal_active),
-        )
+        with profile_block("rule.candidate_scoring"):
+            scoring = self.controller.score_candidate_directions(
+                esdf_grid_m=geometry.esdf_grid_m,
+                grid_spec=geometry.occupancy.grid_spec,
+                theta_goal_rad=float(goal_heading_rad),
+                observed_angle_mask=geometry.processed.observed_angle_mask,
+                processed=geometry.processed,
+                goal_distance_m=float(goal_distance_m),
+                point_goal_active=bool(point_goal_active),
+            )
 
         front_min_esdf_m = (
             float(scoring.min_esdf_m[scoring.front_index])
@@ -608,32 +623,33 @@ class RuleEsdfNavigator:
             and (self.debug_save_first_esdf or self.debug_save_first_rule)
         ):
             frame_bgr = _rgb_to_bgr(frame_rgb)
-            if self.debug_save_first_esdf:
-                save_first_esdf_debug_panel(
-                    path=self.debug_dir / self.debug_filename,
-                    frame_bgr=frame_bgr,
-                    output=output,
-                    config=self.runtime_config,
-                    grid_spec=geometry.occupancy.grid_spec,
-                    occupancy_grid=geometry.occupancy.occupancy_grid,
-                    esdf_grid_m=geometry.esdf_grid_m,
-                    camera_info=self.latest_camera_info,
-                )
-            if self.debug_save_first_rule:
-                save_rule_avoidance_debug_panel(
-                    path=self.debug_dir / self.debug_rule_filename,
-                    grid_spec=geometry.occupancy.grid_spec,
-                    occupancy_grid=geometry.occupancy.occupancy_grid,
-                    esdf_grid_m=geometry.esdf_grid_m,
-                    scoring=scoring,
-                    theta_goal_rad=float(goal_heading_rad),
-                    best_theta_rad=best_theta_rad,
-                    best_score=best_score,
-                    path_min_esdf_m=path_min_esdf_m,
-                    path_mean_esdf_m=path_mean_esdf_m,
-                    linear_velocity_mps=linear_velocity,
-                    angular_velocity_rps=angular_velocity,
-                )
+            with profile_block("rule.first_debug_save"):
+                if self.debug_save_first_esdf:
+                    save_first_esdf_debug_panel(
+                        path=self.debug_dir / self.debug_filename,
+                        frame_bgr=frame_bgr,
+                        output=output,
+                        config=self.runtime_config,
+                        grid_spec=geometry.occupancy.grid_spec,
+                        occupancy_grid=geometry.occupancy.occupancy_grid,
+                        esdf_grid_m=geometry.esdf_grid_m,
+                        camera_info=self.latest_camera_info,
+                    )
+                if self.debug_save_first_rule:
+                    save_rule_avoidance_debug_panel(
+                        path=self.debug_dir / self.debug_rule_filename,
+                        grid_spec=geometry.occupancy.grid_spec,
+                        occupancy_grid=geometry.occupancy.occupancy_grid,
+                        esdf_grid_m=geometry.esdf_grid_m,
+                        scoring=scoring,
+                        theta_goal_rad=float(goal_heading_rad),
+                        best_theta_rad=best_theta_rad,
+                        best_score=best_score,
+                        path_min_esdf_m=path_min_esdf_m,
+                        path_mean_esdf_m=path_mean_esdf_m,
+                        linear_velocity_mps=linear_velocity,
+                        angular_velocity_rps=angular_velocity,
+                    )
             self._first_esdf_debug_saved = True
 
         return {
