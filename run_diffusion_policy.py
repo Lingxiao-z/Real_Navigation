@@ -11,6 +11,7 @@ if __package__ in {None, ""}:
 
 from real_navigation.diffusion_policy_runtime import DiffusionNavigationRuntime
 from real_navigation.ros_interface import Ros1DiffusionPolicyNode, RosTopicConfig
+from real_navigation.runtime_profiler import print_runtime_profile
 from real_navigation.runtime_paths import configure_import_paths
 
 
@@ -74,4 +75,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print_runtime_profile("ctrl_c")
+        raise SystemExit(130)

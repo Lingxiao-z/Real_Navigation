@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 from PIL import Image as PILImage
 
+from .runtime_profiler import profile_block
 from .runtime_paths import configure_import_paths
 
 
@@ -169,13 +170,14 @@ class RuleAvoidanceRuntime:
             if goal_distance_m is None
             else float(goal_distance_m)
         )
-        decision = self.navigator.compute_control(
-            image,
-            goal_heading_rad=float(resolved_goal_heading_rad),
-            goal_distance_m=float(resolved_goal_distance_m),
-            camera_info=camera_info,
-            point_goal_active=bool(point_goal_active),
-        )
+        with profile_block("rule.navigator_compute_control"):
+            decision = self.navigator.compute_control(
+                image,
+                goal_heading_rad=float(resolved_goal_heading_rad),
+                goal_distance_m=float(resolved_goal_distance_m),
+                camera_info=camera_info,
+                point_goal_active=bool(point_goal_active),
+            )
         command = VelocityCommand(
             linear_x_mps=float(decision["linear_velocity_mps"]),
             angular_z_rps=float(decision["angular_velocity_rps"]),
@@ -265,7 +267,8 @@ class DiffusionGuidanceRuntime:
         *,
         camera_info: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        self.pathguide.get_cost_map_via_esdf(_as_pil_rgb(image), camera_info=camera_info)
+        with profile_block("diffusion_guidance.update_cost_map"):
+            self.pathguide.get_cost_map_via_esdf(_as_pil_rgb(image), camera_info=camera_info)
         risk_map = self.pathguide.latest_risk_map
         esdf_grid = self.pathguide.latest_esdf_grid_m
         return {
@@ -280,7 +283,8 @@ class DiffusionGuidanceRuntime:
         }
 
     def gradient(self, trajs: Any, *, scale_factor: float | None = None):
-        return self.pathguide.get_gradient(trajs, goal_pos=None, scale_factor=scale_factor)
+        with profile_block("diffusion_guidance.gradient"):
+            return self.pathguide.get_gradient(trajs, goal_pos=None, scale_factor=scale_factor)
 
 
 def load_camera_info_json(path: str | Path | None) -> dict[str, Any] | None:

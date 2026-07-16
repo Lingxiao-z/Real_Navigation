@@ -26,6 +26,7 @@ from .point_goal import (
     resolve_init_node,
     select_point_goal_state,
 )
+from .runtime_profiler import profile_block
 from .runtime_paths import configure_import_paths
 
 
@@ -227,7 +228,9 @@ class DiffusionNavigationRuntime:
         resolved_frame_id = self._frame_id + 1 if frame_id is None else int(frame_id)
         if resolved_frame_id == self._frame_id:
             return False
-        self.context_queue.append(_as_pil_rgb(image))
+        with profile_block("diffusion.observation_to_pil"):
+            pil_image = _as_pil_rgb(image)
+        self.context_queue.append(pil_image)
         self._frame_id = resolved_frame_id
         return True
 
@@ -346,14 +349,16 @@ class DiffusionNavigationRuntime:
 
         t0 = time.perf_counter()
         torch = self._torch
-        with torch.no_grad():
-            obs_images = self.utils_mod.transform_images(
-                list(self.context_queue),
-                self.model_params["image_size"],
-                center_crop=False,
-            )
+        with profile_block("diffusion.build_observation_tensor"):
+            with torch.no_grad():
+                obs_images = self.utils_mod.transform_images(
+                    list(self.context_queue),
+                    self.model_params["image_size"],
+                    center_crop=False,
+                )
         if self.use_guide and self.pathguide is not None:
-            self.pathguide.get_cost_map_via_esdf(self.context_queue[-1], camera_info=self.runtime_camera_info)
+            with profile_block("diffusion.guidance_cost_map"):
+                self.pathguide.get_cost_map_via_esdf(self.context_queue[-1], camera_info=self.runtime_camera_info)
         traversability_latency_ms = (
             None
             if self.pathguide is None or self.pathguide.latest_model_output is None
@@ -363,43 +368,46 @@ class DiffusionNavigationRuntime:
         obs_images = torch.split(obs_images, 3, dim=1)
         obs_images = torch.cat(obs_images, dim=1).to(self.device)
         if self.use_goal_image:
-            start = max(self.closest_node - self.radius, 0)
-            end = min(self.closest_node + self.radius + 1, self.goal_node)
-            mask = torch.zeros(1).long().to(self.device)
-            goal_images = [
-                self.utils_mod.transform_images(goal_img, self.model_params["image_size"], center_crop=False).to(self.device)
-                for goal_img in self.topomap[start : end + 1]
-            ]
-            goal_images = torch.concat(goal_images, dim=0)
-            obsgoal_cond = self.model(
-                "vision_encoder",
-                obs_img=obs_images.repeat(len(goal_images), 1, 1, 1),
-                goal_img=goal_images,
-                input_goal_mask=mask.repeat(len(goal_images)),
-            )
-            dists = self.model("dist_pred_net", obsgoal_cond=obsgoal_cond)
-            dists_np = self.utils_mod.to_numpy(dists.flatten())
-            min_idx = int(np.argmin(dists_np))
-            sg_idx = min(min_idx + int(dists_np[min_idx] < self.close_threshold), len(obsgoal_cond) - 1)
-            self.closest_node = min_idx + start
-            subgoal_node = sg_idx + start
-            obs_cond = obsgoal_cond[sg_idx].unsqueeze(0)
-            distance_score = float(dists_np[min_idx])
-            closest_node = int(self.closest_node)
-            goal_node = int(self.goal_node)
-            goal_vector_robot = None
-            goal_world_distance_m = None
-            goal_position_world = None
+            with profile_block("diffusion.image_goal_condition"):
+                start = max(self.closest_node - self.radius, 0)
+                end = min(self.closest_node + self.radius + 1, self.goal_node)
+                mask = torch.zeros(1).long().to(self.device)
+                goal_images = [
+                    self.utils_mod.transform_images(goal_img, self.model_params["image_size"], center_crop=False).to(self.device)
+                    for goal_img in self.topomap[start : end + 1]
+                ]
+                goal_images = torch.concat(goal_images, dim=0)
+                obsgoal_cond = self.model(
+                    "vision_encoder",
+                    obs_img=obs_images.repeat(len(goal_images), 1, 1, 1),
+                    goal_img=goal_images,
+                    input_goal_mask=mask.repeat(len(goal_images)),
+                )
+                dists = self.model("dist_pred_net", obsgoal_cond=obsgoal_cond)
+                dists_np = self.utils_mod.to_numpy(dists.flatten())
+                min_idx = int(np.argmin(dists_np))
+                sg_idx = min(min_idx + int(dists_np[min_idx] < self.close_threshold), len(obsgoal_cond) - 1)
+                self.closest_node = min_idx + start
+                subgoal_node = sg_idx + start
+                obs_cond = obsgoal_cond[sg_idx].unsqueeze(0)
+                distance_score = float(dists_np[min_idx])
+                closest_node = int(self.closest_node)
+                goal_node = int(self.goal_node)
+                goal_vector_robot = None
+                goal_world_distance_m = None
+                goal_position_world = None
         else:
             if self.is_point_goal:
                 if pose is None:
                     raise RuntimeError("point_goal requires the current odometry pose.")
-                obs_cond, goal_meta = self._build_point_goal_condition(obs_images, pose)
+                with profile_block("diffusion.point_goal_condition"):
+                    obs_cond, goal_meta = self._build_point_goal_condition(obs_images, pose)
                 goal_vector_robot = goal_meta["goal_vector_robot"]
                 goal_world_distance_m = float(goal_meta["goal_world_distance_m"])
                 goal_position_world = goal_meta["goal_position_world"]
             else:
-                obs_cond, goal_meta = self._build_target_free_condition(obs_images)
+                with profile_block("diffusion.target_free_condition"):
+                    obs_cond, goal_meta = self._build_target_free_condition(obs_images)
                 goal_vector_robot = None
                 goal_world_distance_m = None
                 goal_position_world = None
@@ -418,56 +426,64 @@ class DiffusionNavigationRuntime:
             device=self.device,
         )
         self.noise_scheduler.set_timesteps(self.num_diffusion_iters)
-        for k in self.noise_scheduler.timesteps[:]:
-            with torch.no_grad():
-                noise_pred = self.model(
-                    "noise_pred_net",
-                    sample=naction,
-                    timestep=k,
-                    global_cond=obs_cond,
-                )
-                naction = self.noise_scheduler.step(
-                    model_output=noise_pred,
-                    timestep=k,
-                    sample=naction,
-                ).prev_sample
-            goal_grad = None
-            if self.is_point_goal and goal_vector_robot is not None:
-                goal_grad = self._goal_cost_gradient(naction, goal_vector_robot)
-            collision_grad = None
-            if self.use_guide and self.pathguide is not None and k <= 6:
-                naction_for_grad = naction if k > 2 else naction.detach().clone()
-                collision_grad, _ = self.pathguide.get_gradient(
-                    naction_for_grad,
-                    goal_pos=None,
-                    scale_factor=self.scale_factor,
-                )
-                if k <= 2:
-                    if goal_grad is not None:
-                        naction_for_grad -= goal_grad
-                    if collision_grad is not None:
-                        naction_for_grad -= collision_grad
-                    naction = naction_for_grad
-                    continue
-            if goal_grad is not None:
-                naction -= goal_grad
-            if collision_grad is not None:
-                naction -= collision_grad
+        with profile_block("diffusion.denoising_loop"):
+            for k in self.noise_scheduler.timesteps[:]:
+                with torch.no_grad():
+                    with profile_block("diffusion.noise_prediction"):
+                        noise_pred = self.model(
+                            "noise_pred_net",
+                            sample=naction,
+                            timestep=k,
+                            global_cond=obs_cond,
+                        )
+                    with profile_block("diffusion.scheduler_step"):
+                        naction = self.noise_scheduler.step(
+                            model_output=noise_pred,
+                            timestep=k,
+                            sample=naction,
+                        ).prev_sample
+                goal_grad = None
+                if self.is_point_goal and goal_vector_robot is not None:
+                    with profile_block("diffusion.goal_gradient"):
+                        goal_grad = self._goal_cost_gradient(naction, goal_vector_robot)
+                collision_grad = None
+                if self.use_guide and self.pathguide is not None and k <= 6:
+                    naction_for_grad = naction if k > 2 else naction.detach().clone()
+                    with profile_block("diffusion.collision_gradient"):
+                        collision_grad, _ = self.pathguide.get_gradient(
+                            naction_for_grad,
+                            goal_pos=None,
+                            scale_factor=self.scale_factor,
+                        )
+                    if k <= 2:
+                        if goal_grad is not None:
+                            naction_for_grad -= goal_grad
+                        if collision_grad is not None:
+                            naction_for_grad -= collision_grad
+                        naction = naction_for_grad
+                        continue
+                if goal_grad is not None:
+                    naction -= goal_grad
+                if collision_grad is not None:
+                    naction -= collision_grad
 
-        naction_np = self.utils_mod.to_numpy(self.train_utils_mod.get_action(naction))
-        selected_traj, selected_num = self.pathopt.select_trajectory(
-            naction_np,
-            l=self.waypoint_index,
-            angle_threshold=45,
-        )
-        chosen_waypoint = np.array(selected_traj[self.waypoint_index], dtype=np.float32)
+        with profile_block("diffusion.action_selection"):
+            naction_np = self.utils_mod.to_numpy(self.train_utils_mod.get_action(naction))
+            selected_traj, selected_num = self.pathopt.select_trajectory(
+                naction_np,
+                l=self.waypoint_index,
+                angle_threshold=45,
+            )
+            chosen_waypoint = np.array(selected_traj[self.waypoint_index], dtype=np.float32)
         if self.model_params.get("normalize", False):
             chosen_waypoint[:2] *= self.scale_factor / self.scale
 
-        linear_x_mps, angular_z_rps = self._pd_controller(chosen_waypoint)
+        with profile_block("diffusion.pd_controller"):
+            linear_x_mps, angular_z_rps = self._pd_controller(chosen_waypoint)
         inference_sec = float(time.perf_counter() - t0)
         if self.clear_cuda_cache and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            with profile_block("diffusion.clear_cuda_cache"):
+                torch.cuda.empty_cache()
 
         metadata = {
             "status": "running",

@@ -11,6 +11,7 @@ from PIL import Image as PILImage
 
 from .core import RuleAvoidanceRuntime, VelocityCommand
 from .diffusion_policy_runtime import DiffusionNavigationRuntime
+from .runtime_profiler import profile_block
 
 
 def _trace(message: str) -> None:
@@ -188,7 +189,8 @@ class Ros1RuleAvoidanceNode:
 
     def _image_callback(self, message: Any) -> None:
         try:
-            image = ros_image_message_to_rgb_array(message)
+            with profile_block("ros.rule.image_decode"):
+                image = ros_image_message_to_rgb_array(message)
         except Exception as exc:
             self.rospy.logwarn("OmniGuard image decode failed: %s", exc)
             return
@@ -208,7 +210,8 @@ class Ros1RuleAvoidanceNode:
 
     def _camera_info_callback(self, message: Any) -> None:
         try:
-            camera_info = camera_info_message_to_dict(message)
+            with profile_block("ros.rule.camera_info_decode"):
+                camera_info = camera_info_message_to_dict(message)
         except Exception as exc:
             self.rospy.logwarn("OmniGuard CameraInfo decode failed: %s", exc)
             return
@@ -268,23 +271,27 @@ class Ros1RuleAvoidanceNode:
                     f"frame_id={frame_id} camera_info={'yes' if camera_info is not None else 'no'}"
                 )
             start = time.perf_counter()
-            try:
-                decision = self.runtime.compute(
-                    image,
-                    goal_heading_rad=self.goal_heading_rad,
-                    goal_distance_m=self.goal_distance_m,
-                    camera_info=camera_info,
-                    point_goal_active=self.point_goal_active,
-                )
-            except Exception as exc:
-                self.rospy.logerr("OmniGuard rule avoidance failed: %s", exc)
-                rate.sleep()
-                continue
-            metadata = decision.to_dict()
-            metadata["ros_frame_id"] = int(frame_id)
-            metadata["ros_loop_sec"] = float(time.perf_counter() - start)
-            self._cmd_vel_pub.publish(twist_from_command(decision.command))
-            self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
+            with profile_block("ros.rule.loop_total"):
+                try:
+                    with profile_block("rule.runtime_compute"):
+                        decision = self.runtime.compute(
+                            image,
+                            goal_heading_rad=self.goal_heading_rad,
+                            goal_distance_m=self.goal_distance_m,
+                            camera_info=camera_info,
+                            point_goal_active=self.point_goal_active,
+                        )
+                except Exception as exc:
+                    self.rospy.logerr("OmniGuard rule avoidance failed: %s", exc)
+                    rate.sleep()
+                    continue
+                metadata = decision.to_dict()
+                metadata["ros_frame_id"] = int(frame_id)
+                metadata["ros_loop_sec"] = float(time.perf_counter() - start)
+                with profile_block("ros.rule.publish_cmd_vel"):
+                    self._cmd_vel_pub.publish(twist_from_command(decision.command))
+                with profile_block("ros.rule.publish_status"):
+                    self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
             if trace_this_frame:
                 _trace(
                     "published command "
@@ -343,7 +350,8 @@ class Ros1DiffusionPolicyNode:
 
     def _image_callback(self, message: Any) -> None:
         try:
-            image = ros_image_message_to_rgb_array(message)
+            with profile_block("ros.diffusion.image_decode"):
+                image = ros_image_message_to_rgb_array(message)
         except Exception as exc:
             self.rospy.logwarn("OmniGuard diffusion image decode failed: %s", exc)
             return
@@ -353,7 +361,8 @@ class Ros1DiffusionPolicyNode:
 
     def _camera_info_callback(self, message: Any) -> None:
         try:
-            camera_info = camera_info_message_to_dict(message)
+            with profile_block("ros.diffusion.camera_info_decode"):
+                camera_info = camera_info_message_to_dict(message)
         except Exception as exc:
             self.rospy.logwarn("OmniGuard diffusion CameraInfo decode failed: %s", exc)
             return
@@ -363,7 +372,8 @@ class Ros1DiffusionPolicyNode:
 
     def _odometry_callback(self, message: Any) -> None:
         try:
-            pose = odometry_message_to_pose(message)
+            with profile_block("ros.diffusion.odometry_decode"):
+                pose = odometry_message_to_pose(message)
         except Exception as exc:
             self.rospy.logwarn("OmniGuard diffusion odometry decode failed: %s", exc)
             return
@@ -387,17 +397,23 @@ class Ros1DiffusionPolicyNode:
                 continue
             last_frame_id = frame_id
             start = time.perf_counter()
-            try:
-                self.runtime.set_camera_info(camera_info)
-                self.runtime.append_observation(image, frame_id=frame_id)
-                decision = self.runtime.step(pose=pose)
-            except Exception as exc:
-                self.rospy.logerr("OmniGuard diffusion policy failed: %s", exc)
-                rate.sleep()
-                continue
-            metadata = decision.to_dict()
-            metadata["ros_frame_id"] = int(frame_id)
-            metadata["ros_loop_sec"] = float(time.perf_counter() - start)
-            self._cmd_vel_pub.publish(twist_from_command(decision.command))
-            self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
+            with profile_block("ros.diffusion.loop_total"):
+                try:
+                    with profile_block("diffusion.set_camera_info"):
+                        self.runtime.set_camera_info(camera_info)
+                    with profile_block("diffusion.append_observation"):
+                        self.runtime.append_observation(image, frame_id=frame_id)
+                    with profile_block("diffusion.runtime_step"):
+                        decision = self.runtime.step(pose=pose)
+                except Exception as exc:
+                    self.rospy.logerr("OmniGuard diffusion policy failed: %s", exc)
+                    rate.sleep()
+                    continue
+                metadata = decision.to_dict()
+                metadata["ros_frame_id"] = int(frame_id)
+                metadata["ros_loop_sec"] = float(time.perf_counter() - start)
+                with profile_block("ros.diffusion.publish_cmd_vel"):
+                    self._cmd_vel_pub.publish(twist_from_command(decision.command))
+                with profile_block("ros.diffusion.publish_status"):
+                    self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
             rate.sleep()

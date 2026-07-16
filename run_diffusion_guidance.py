@@ -11,6 +11,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from real_navigation.core import DiffusionGuidanceRuntime, load_camera_info_json
+from real_navigation.runtime_profiler import print_runtime_profile
 from real_navigation.runtime_paths import configure_import_paths
 
 
@@ -45,4 +46,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print_runtime_profile("ctrl_c")
+        raise SystemExit(130)
