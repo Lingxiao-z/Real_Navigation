@@ -13,6 +13,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from real_navigation.core import RuleAvoidanceRuntime, load_camera_info_json
+from real_navigation.point_goal import resolve_optional_coordinate_goal
 from real_navigation.ros_interface import Ros1RuleAvoidanceNode, RosTopicConfig
 from real_navigation.runtime_paths import configure_import_paths
 
@@ -90,18 +91,55 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        "--goal-x-m",
+        type=float,
+        default=None,
+        help="Optional target x coordinate in the stella_start frame (forward at startup).",
+    )
+    parser.add_argument(
+        "--goal-y-m",
+        type=float,
+        default=None,
+        help="Optional target y coordinate in the stella_start frame (left at startup).",
+    )
     parser.add_argument("--ros1", action="store_true", help="Use ROS1 Image/CameraInfo input and cmd_vel output.")
     parser.add_argument("--node-name", default="omniguard_rule_avoidance", help="ROS1 node name.")
     parser.add_argument("--image-topic", default="/camera/color/image_raw", help="ROS1 sensor_msgs/Image topic.")
     parser.add_argument("--camera-info-topic", default="/camera/color/camera_info", help="ROS1 CameraInfo topic.")
     parser.add_argument("--cmd-vel-topic", default="/cmd_vel", help="ROS1 geometry_msgs/Twist output topic.")
     parser.add_argument("--status-topic", default="/omniguard/status", help="ROS1 JSON status output topic.")
+    parser.add_argument(
+        "--odometry-topic",
+        default="/stella_vslam/odom",
+        help="ROS1 odometry input used only when --goal-x-m/--goal-y-m are set.",
+    )
+    parser.add_argument(
+        "--localization-status-topic",
+        default="/stella_vslam/status",
+        help="stella_vslam JSON status input used only in coordinate point-goal mode.",
+    )
+    parser.add_argument(
+        "--localization-timeout-sec",
+        type=float,
+        default=1.0,
+        help="Stop when point-goal localization input is older than this duration.",
+    )
     parser.add_argument("--rate-hz", type=float, default=10.0, help="ROS1 control loop rate.")
     return parser
 
 
 def main() -> int:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        coordinate_goal = resolve_optional_coordinate_goal(args.goal_x_m, args.goal_y_m)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if coordinate_goal is not None and not args.ros1:
+        parser.error("Coordinate point-goal mode requires --ros1 for stella_vslam odometry.")
+    if coordinate_goal is not None and float(args.localization_timeout_sec) <= 0.0:
+        parser.error("--localization-timeout-sec must be positive.")
     root = configure_import_paths(Path(__file__).resolve())
     output_dir = args.output_dir
     rule_overrides = None
@@ -113,7 +151,8 @@ def main() -> int:
     _trace(
         "parsed args "
         f"ros1={args.ros1} config={args.config} device={args.device} "
-        f"image_topic={args.image_topic} camera_info_topic={args.camera_info_topic}"
+        f"image_topic={args.image_topic} camera_info_topic={args.camera_info_topic} "
+        f"coordinate_goal={coordinate_goal}"
     )
     _trace("creating RuleAvoidanceRuntime")
     runtime = RuleAvoidanceRuntime.from_config_path(
@@ -146,12 +185,17 @@ def main() -> int:
             topics=RosTopicConfig(
                 image=args.image_topic,
                 camera_info=args.camera_info_topic,
+                odometry=args.odometry_topic,
                 cmd_vel=args.cmd_vel_topic,
                 status=args.status_topic,
+                localization_status=args.localization_status_topic,
             ),
             goal_heading_rad=goal_heading_rad,
             goal_distance_m=float(explore_distance_m),
-            point_goal_active=bool(args.point_goal_active),
+            point_goal_active=bool(args.point_goal_active or coordinate_goal is not None),
+            goal_x_m=None if coordinate_goal is None else coordinate_goal[0],
+            goal_y_m=None if coordinate_goal is None else coordinate_goal[1],
+            localization_timeout_sec=float(args.localization_timeout_sec),
             rate_hz=float(args.rate_hz),
         )
         _trace("ROS adapter ready; entering spin loop")

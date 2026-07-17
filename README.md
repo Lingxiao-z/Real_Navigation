@@ -1,10 +1,11 @@
 # real_navigation
 
-`real_navigation` 是从 `navigation/algorithm_layer/OmniGuard` 拆出来的真机运行目录。当前只做最基础的 **无目标探索（target-free exploration）**：机器人不接收 point goal，不接收 image goal，不依赖 topomap、odom 或世界坐标，只根据当前相机视野决定下一步怎么走。
+`real_navigation` 是从 `navigation/algorithm_layer/OmniGuard` 拆出来的真机运行目录。默认运行最基础的 **无目标探索（target-free exploration）**：机器人不接收 point goal，不接收 image goal，不依赖 topomap、odom 或世界坐标，只根据当前相机视野决定下一步怎么走。规则式入口也提供可选的 stella_vslam 相对坐标 point-goal 模式；只有显式传入 `--goal-x-m` 和 `--goal-y-m` 时才启用。
 
-当前主流程只有两条：
+当前主流程和可选扩展如下：
 
 - **规则式无目标探索**：RGB 图像 + CameraInfo -> traversability / 局部 ESDF -> 在视野候选方向里选择更安全的方向 -> `cmd_vel`。
+- **规则式坐标目标扩展**：在同一套局部 ESDF 避障上，根据 `/stella_vslam/odom` 实时更新目标方向和距离；定位失效时停车。
 - **扩散式无目标探索**：RGB 图像上下文 -> NoMaD/NaviDiffusor 的 no-goal/goal-mask 条件 -> 可选 ESDF guidance 避开风险轨迹 -> `cmd_vel`。
 
 这里的 `goal_masked` 只是扩散模型接口里的“忽略 goal 输入”实现方式，不表示需要 image goal。

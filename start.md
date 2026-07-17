@@ -138,3 +138,24 @@ python run_rule_avoidance.py --ros1 \
   --save-first-debug \
   --output-dir /home/rapidlab/project/real_navigation/outputs
 ```
+
+不添加目标坐标时，上面的命令仍然运行原有的无目标规则避障。需要导航到相对启动位置的坐标时，先启动 stella_vslam 并确认 `/stella_vslam/status` 为 `Tracking`，然后在同一条命令末尾增加目标参数。例如正前方 20 m：
+
+```bash
+python run_rule_avoidance.py --ros1 \
+  --image-topic /rgb/image_raw \
+  --camera-info-topic /rgb/camera_info \
+  --cmd-vel-topic /cmd_vel \
+  --status-topic /omniguard/status \
+  --rate-hz 10 \
+  --device auto \
+  --save-first-debug \
+  --output-dir /home/rapidlab/project/real_navigation/outputs \
+  --goal-x-m 20.0 \
+  --goal-y-m 0.0 \
+  --odometry-topic /stella_vslam/odom \
+  --localization-status-topic /stella_vslam/status \
+  --localization-timeout-sec 1.0
+```
+
+坐标系为 `stella_start`：`x` 正方向是机器人启动时的正前方，`y` 正方向是启动时的左侧。只提供 `goal-x-m` 或只提供 `goal-y-m` 会直接拒绝启动；定位丢失或超过超时时间时，节点会持续发布零速度。

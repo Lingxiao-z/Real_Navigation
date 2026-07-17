@@ -7,6 +7,61 @@ from typing import Any
 import numpy as np
 
 
+def normalize_angle_rad(angle_rad: float) -> float:
+    return float((float(angle_rad) + math.pi) % (2.0 * math.pi) - math.pi)
+
+
+def resolve_optional_coordinate_goal(
+    goal_x_m: float | None,
+    goal_y_m: float | None,
+) -> tuple[float, float] | None:
+    if (goal_x_m is None) != (goal_y_m is None):
+        raise ValueError("--goal-x-m and --goal-y-m must be provided together.")
+    if goal_x_m is None:
+        return None
+    goal = (float(goal_x_m), float(goal_y_m))
+    if not all(math.isfinite(value) for value in goal):
+        raise ValueError("Point-goal coordinates must be finite numbers.")
+    return goal
+
+
+def coordinate_goal_from_pose(
+    *,
+    goal_x_m: float,
+    goal_y_m: float,
+    current_pose: dict[str, float],
+) -> dict[str, float]:
+    values = {
+        "goal_x_m": float(goal_x_m),
+        "goal_y_m": float(goal_y_m),
+        "robot_x_m": float(current_pose["x_m"]),
+        "robot_y_m": float(current_pose["y_m"]),
+        "robot_yaw_rad": float(current_pose["yaw_rad"]),
+    }
+    if not all(math.isfinite(value) for value in values.values()):
+        raise ValueError("Point-goal coordinates and robot pose must be finite numbers.")
+
+    delta_x_m = values["goal_x_m"] - values["robot_x_m"]
+    delta_y_m = values["goal_y_m"] - values["robot_y_m"]
+    goal_world_yaw_rad = math.atan2(delta_y_m, delta_x_m)
+    goal_bearing_ros_rad = normalize_angle_rad(goal_world_yaw_rad - values["robot_yaw_rad"])
+
+    # The ESDF controller uses clockwise-positive image/model angles, while
+    # ROS base_link yaw is counter-clockwise positive.
+    goal_heading_rad = normalize_angle_rad(-goal_bearing_ros_rad)
+    return {
+        **values,
+        "goal_delta_x_m": float(delta_x_m),
+        "goal_delta_y_m": float(delta_y_m),
+        "goal_distance_m": float(math.hypot(delta_x_m, delta_y_m)),
+        "goal_world_yaw_rad": float(goal_world_yaw_rad),
+        "goal_bearing_ros_rad": float(goal_bearing_ros_rad),
+        "goal_bearing_ros_deg": float(math.degrees(goal_bearing_ros_rad)),
+        "goal_heading_rad": float(goal_heading_rad),
+        "goal_heading_deg": float(math.degrees(goal_heading_rad)),
+    }
+
+
 def load_position_file(path: str | Path) -> np.ndarray:
     position_path = Path(path).expanduser()
     if not position_path.exists():

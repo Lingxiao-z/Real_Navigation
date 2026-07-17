@@ -11,6 +11,7 @@ from PIL import Image as PILImage
 
 from .core import RuleAvoidanceRuntime, VelocityCommand
 from .diffusion_policy_runtime import DiffusionNavigationRuntime
+from .point_goal import coordinate_goal_from_pose, resolve_optional_coordinate_goal
 
 
 def _trace(message: str) -> None:
@@ -29,6 +30,7 @@ class RosTopicConfig:
     odometry: str = "/odom"
     cmd_vel: str = "/cmd_vel"
     status: str = "/omniguard/status"
+    localization_status: str = "/stella_vslam/status"
 
 
 def camera_info_message_to_dict(message: Any) -> dict[str, Any]:
@@ -127,6 +129,31 @@ def odometry_message_to_pose(message: Any) -> dict[str, float]:
     }
 
 
+def localization_stop_reason(
+    *,
+    pose: dict[str, float] | None,
+    pose_age_sec: float | None,
+    status: dict[str, Any] | None,
+    status_age_sec: float | None,
+    timeout_sec: float,
+) -> str | None:
+    if pose is None or pose_age_sec is None:
+        return "waiting_for_stella_odometry"
+    if status is None or status_age_sec is None:
+        return "waiting_for_stella_status"
+    if pose_age_sec > float(timeout_sec):
+        return "stella_odometry_timeout"
+    if status_age_sec > float(timeout_sec):
+        return "stella_status_timeout"
+    if str(status.get("tracking_state", "")) != "Tracking":
+        return "stella_tracking_not_ready"
+    if not bool(status.get("pose_valid", False)):
+        return "stella_pose_invalid"
+    if not bool(status.get("origin_initialized", False)):
+        return "stella_origin_not_initialized"
+    return None
+
+
 class Ros1RuleAvoidanceNode:
     """ROS1 adapter for the rule-based runtime.
 
@@ -142,8 +169,12 @@ class Ros1RuleAvoidanceNode:
         goal_heading_rad: float = 0.0,
         goal_distance_m: float = 999.0,
         point_goal_active: bool = False,
+        goal_x_m: float | None = None,
+        goal_y_m: float | None = None,
+        localization_timeout_sec: float = 1.0,
         rate_hz: float = 10.0,
     ) -> None:
+        coordinate_goal = resolve_optional_coordinate_goal(goal_x_m, goal_y_m)
         try:
             import rospy
             from geometry_msgs.msg import Twist
@@ -159,17 +190,26 @@ class Ros1RuleAvoidanceNode:
         self.topics = topics
         self.goal_heading_rad = float(goal_heading_rad)
         self.goal_distance_m = float(goal_distance_m)
-        self.point_goal_active = bool(point_goal_active)
+        self.coordinate_goal = coordinate_goal
+        self.point_goal_active = bool(point_goal_active or coordinate_goal is not None)
+        self.localization_timeout_sec = float(localization_timeout_sec)
+        if self.coordinate_goal is not None and self.localization_timeout_sec <= 0.0:
+            raise ValueError("localization_timeout_sec must be positive.")
         self.rate_hz = float(rate_hz)
         self._lock = threading.Lock()
         self._image: np.ndarray | None = None
         self._camera_info: dict[str, Any] | None = None
+        self._pose: dict[str, float] | None = None
+        self._pose_received_at: float | None = None
+        self._localization_status: dict[str, Any] | None = None
+        self._localization_status_received_at: float | None = None
         self._frame_id = 0
         self._first_image_logged = False
         self._first_camera_info_logged = False
         self._last_wait_image_log_time = 0.0
         self._last_wait_new_frame_log_time = 0.0
         self._compute_count = 0
+        self._last_stop_reason: str | None = None
 
         self._image_sub = rospy.Subscriber(topics.image, Image, self._image_callback, queue_size=1)
         self._camera_info_sub = rospy.Subscriber(
@@ -178,13 +218,41 @@ class Ros1RuleAvoidanceNode:
             self._camera_info_callback,
             queue_size=1,
         )
+        if self.coordinate_goal is not None:
+            try:
+                from nav_msgs.msg import Odometry
+            except ModuleNotFoundError as exc:
+                raise RuntimeError("nav_msgs is required for coordinate point-goal mode.") from exc
+            self._odom_sub = rospy.Subscriber(
+                topics.odometry,
+                Odometry,
+                self._odometry_callback,
+                queue_size=1,
+            )
+            self._localization_status_sub = rospy.Subscriber(
+                topics.localization_status,
+                String,
+                self._localization_status_callback,
+                queue_size=1,
+            )
+        else:
+            self._odom_sub = None
+            self._localization_status_sub = None
         self._cmd_vel_pub = rospy.Publisher(topics.cmd_vel, Twist, queue_size=1)
         self._status_pub = rospy.Publisher(topics.status, String, queue_size=1)
+        rospy.on_shutdown(self._shutdown_callback)
         _trace(
             "ROS1 rule node subscribed "
             f"image={topics.image} camera_info={topics.camera_info}; "
             f"publishing cmd_vel={topics.cmd_vel} status={topics.status}"
         )
+        if self.coordinate_goal is not None:
+            _trace(
+                "coordinate point-goal enabled "
+                f"goal=({self.coordinate_goal[0]:.3f}, {self.coordinate_goal[1]:.3f}) "
+                f"odometry={topics.odometry} localization_status={topics.localization_status} "
+                f"timeout_sec={self.localization_timeout_sec:.3f}"
+            )
 
     def _image_callback(self, message: Any) -> None:
         try:
@@ -227,19 +295,151 @@ class Ros1RuleAvoidanceNode:
                 f"model={camera_info['distortion_model']}"
             )
 
-    def _snapshot(self) -> tuple[int, np.ndarray | None, dict[str, Any] | None]:
+    def _odometry_callback(self, message: Any) -> None:
+        try:
+            pose = odometry_message_to_pose(message)
+            coordinate_goal_from_pose(
+                goal_x_m=self.coordinate_goal[0],
+                goal_y_m=self.coordinate_goal[1],
+                current_pose=pose,
+            )
+        except Exception as exc:
+            self.rospy.logwarn_throttle(2.0, "Invalid stella_vslam odometry: %s", exc)
+            return
+        with self._lock:
+            self._pose = pose
+            self._pose_received_at = time.monotonic()
+
+    def _localization_status_callback(self, message: Any) -> None:
+        try:
+            status = json.loads(str(message.data))
+            if not isinstance(status, dict):
+                raise ValueError("status payload must be a JSON object")
+        except Exception as exc:
+            self.rospy.logwarn_throttle(2.0, "Invalid stella_vslam status: %s", exc)
+            return
+        with self._lock:
+            self._localization_status = status
+            self._localization_status_received_at = time.monotonic()
+
+    def _snapshot(
+        self,
+    ) -> tuple[
+        int,
+        np.ndarray | None,
+        dict[str, Any] | None,
+        dict[str, float] | None,
+        float | None,
+        dict[str, Any] | None,
+        float | None,
+    ]:
         with self._lock:
             image = self._image
             camera_info = None if self._camera_info is None else dict(self._camera_info)
-            return self._frame_id, image, camera_info
+            pose = None if self._pose is None else dict(self._pose)
+            localization_status = (
+                None if self._localization_status is None else dict(self._localization_status)
+            )
+            return (
+                self._frame_id,
+                image,
+                camera_info,
+                pose,
+                self._pose_received_at,
+                localization_status,
+                self._localization_status_received_at,
+            )
+
+    def _publish_coordinate_stop(
+        self,
+        *,
+        reason: str,
+        frame_id: int,
+        pose: dict[str, float] | None,
+        localization_status: dict[str, Any] | None,
+    ) -> None:
+        goal_x_m, goal_y_m = self.coordinate_goal
+        metadata = {
+            "runtime": "rule_esdf",
+            "task_mode": "point_goal_extension",
+            "target_required": True,
+            "world_coordinate_required": True,
+            "goal_x_m": float(goal_x_m),
+            "goal_y_m": float(goal_y_m),
+            "robot_pose": pose,
+            "localization_ready": False,
+            "localization_tracking_state": None
+            if localization_status is None
+            else localization_status.get("tracking_state"),
+            "safety_stop_reason": str(reason),
+            "ros_frame_id": int(frame_id),
+            "linear_x_mps": 0.0,
+            "angular_z_rps": 0.0,
+        }
+        self._cmd_vel_pub.publish(self.Twist())
+        self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
+        if reason != self._last_stop_reason:
+            _trace(f"point-goal safety stop reason={reason}")
+            self._last_stop_reason = reason
+
+    def _shutdown_callback(self) -> None:
+        try:
+            self._cmd_vel_pub.publish(self.Twist())
+        except Exception:
+            pass
 
     def spin(self) -> None:
         _trace(f"spin loop started rate_hz={self.rate_hz}")
         rate = self.rospy.Rate(max(self.rate_hz, 1e-3))
         last_frame_id = -1
         while not self.rospy.is_shutdown():
-            frame_id, image, camera_info = self._snapshot()
+            (
+                frame_id,
+                image,
+                camera_info,
+                pose,
+                pose_received_at,
+                localization_status,
+                localization_status_received_at,
+            ) = self._snapshot()
+            coordinate_goal_state = None
+            if self.coordinate_goal is not None:
+                now = time.monotonic()
+                pose_age_sec = None if pose_received_at is None else max(0.0, now - pose_received_at)
+                status_age_sec = (
+                    None
+                    if localization_status_received_at is None
+                    else max(0.0, now - localization_status_received_at)
+                )
+                stop_reason = localization_stop_reason(
+                    pose=pose,
+                    pose_age_sec=pose_age_sec,
+                    status=localization_status,
+                    status_age_sec=status_age_sec,
+                    timeout_sec=self.localization_timeout_sec,
+                )
+                if stop_reason is not None:
+                    self._publish_coordinate_stop(
+                        reason=stop_reason,
+                        frame_id=frame_id,
+                        pose=pose,
+                        localization_status=localization_status,
+                    )
+                    rate.sleep()
+                    continue
+                coordinate_goal_state = coordinate_goal_from_pose(
+                    goal_x_m=self.coordinate_goal[0],
+                    goal_y_m=self.coordinate_goal[1],
+                    current_pose=pose,
+                )
             if image is None:
+                if self.coordinate_goal is not None:
+                    self._publish_coordinate_stop(
+                        reason="waiting_for_camera_image",
+                        frame_id=frame_id,
+                        pose=pose,
+                        localization_status=localization_status,
+                    )
                 now = time.perf_counter()
                 if now - self._last_wait_image_log_time >= 2.0:
                     _trace(
@@ -249,6 +449,9 @@ class Ros1RuleAvoidanceNode:
                     self._last_wait_image_log_time = now
                 rate.sleep()
                 continue
+            if self.coordinate_goal is not None and self._last_stop_reason is not None:
+                _trace("point-goal inputs ready; control resumed")
+                self._last_stop_reason = None
             if frame_id == last_frame_id:
                 now = time.perf_counter()
                 if now - self._last_wait_new_frame_log_time >= 5.0:
@@ -269,20 +472,43 @@ class Ros1RuleAvoidanceNode:
                 )
             start = time.perf_counter()
             try:
+                resolved_goal_heading_rad = (
+                    self.goal_heading_rad
+                    if coordinate_goal_state is None
+                    else coordinate_goal_state["goal_heading_rad"]
+                )
+                resolved_goal_distance_m = (
+                    self.goal_distance_m
+                    if coordinate_goal_state is None
+                    else coordinate_goal_state["goal_distance_m"]
+                )
                 decision = self.runtime.compute(
                     image,
-                    goal_heading_rad=self.goal_heading_rad,
-                    goal_distance_m=self.goal_distance_m,
+                    goal_heading_rad=resolved_goal_heading_rad,
+                    goal_distance_m=resolved_goal_distance_m,
                     camera_info=camera_info,
                     point_goal_active=self.point_goal_active,
                 )
             except Exception as exc:
                 self.rospy.logerr("OmniGuard rule avoidance failed: %s", exc)
+                if self.coordinate_goal is not None:
+                    self._publish_coordinate_stop(
+                        reason="rule_avoidance_compute_failed",
+                        frame_id=frame_id,
+                        pose=pose,
+                        localization_status=localization_status,
+                    )
                 rate.sleep()
                 continue
             metadata = decision.to_dict()
             metadata["ros_frame_id"] = int(frame_id)
             metadata["ros_loop_sec"] = float(time.perf_counter() - start)
+            if coordinate_goal_state is not None:
+                metadata.update(coordinate_goal_state)
+                metadata["localization_ready"] = True
+                metadata["localization_tracking_state"] = localization_status.get("tracking_state")
+                metadata["localization_pose_age_sec"] = float(pose_age_sec)
+                metadata["localization_status_age_sec"] = float(status_age_sec)
             self._cmd_vel_pub.publish(twist_from_command(decision.command))
             self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
             if trace_this_frame:
