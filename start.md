@@ -158,4 +158,4 @@ python run_rule_avoidance.py --ros1 \
   --localization-timeout-sec 1.0
 ```
 
-坐标系为 `stella_start`：`x` 正方向是机器人启动时的正前方，`y` 正方向是启动时的左侧。只提供 `goal-x-m` 或只提供 `goal-y-m` 会直接拒绝启动；定位丢失或超过超时时间时，节点会持续发布零速度。
+坐标系为 `stella_start`：`x` 正方向是机器人启动时的正前方，`y` 正方向是启动时的左侧。只提供 `goal-x-m` 或只提供 `goal-y-m` 会直接拒绝启动；定位从未成功时保持零速度等待，短时丢失时暂停坐标目标并限速执行无目标规则避障，达到 `--localization-loss-grace-sec` 后停车，定位稳定恢复后继续坐标导航。

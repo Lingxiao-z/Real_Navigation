@@ -11,7 +11,14 @@ from real_navigation.point_goal import (
     coordinate_goal_from_pose,
     resolve_optional_coordinate_goal,
 )
-from real_navigation.ros_interface import Ros1RuleAvoidanceNode, RosTopicConfig, localization_stop_reason
+from real_navigation.core import VelocityCommand
+from real_navigation.ros_interface import (
+    LocalizationRecoveryGate,
+    Ros1RuleAvoidanceNode,
+    RosTopicConfig,
+    clamp_velocity_command,
+    localization_stop_reason,
+)
 from run_rule_avoidance import build_parser
 
 
@@ -108,6 +115,89 @@ class LocalizationHealthTest(unittest.TestCase):
             ),
             "stella_tracking_not_ready",
         )
+
+
+class LocalizationRecoveryGateTest(unittest.TestCase):
+    def test_initial_missing_localization_waits_without_degraded_motion(self) -> None:
+        gate = LocalizationRecoveryGate(grace_sec=5.0, recovery_confirm_sec=0.5)
+        decision = gate.update(
+            localization_ready=False,
+            now_sec=10.0,
+            failure_reason="waiting_for_stella_odometry",
+        )
+        self.assertEqual(decision.mode, "waiting")
+
+    def test_tracking_loss_enters_degraded_mode_then_stops(self) -> None:
+        gate = LocalizationRecoveryGate(grace_sec=5.0, recovery_confirm_sec=0.5)
+        self.assertEqual(
+            gate.update(localization_ready=True, now_sec=10.0, failure_reason=None).mode,
+            "tracking",
+        )
+        degraded = gate.update(
+            localization_ready=False,
+            now_sec=11.0,
+            failure_reason="stella_tracking_not_ready",
+        )
+        self.assertEqual(degraded.mode, "degraded")
+        self.assertEqual(
+            gate.update(
+                localization_ready=False,
+                now_sec=16.0,
+                failure_reason="stella_odometry_timeout",
+            ).mode,
+            "stopped",
+        )
+
+    def test_zero_grace_stops_on_first_tracking_failure(self) -> None:
+        gate = LocalizationRecoveryGate(grace_sec=0.0, recovery_confirm_sec=0.5)
+        gate.update(localization_ready=True, now_sec=1.0, failure_reason=None)
+
+        decision = gate.update(
+            localization_ready=False,
+            now_sec=2.0,
+            failure_reason="stella_tracking_not_ready",
+        )
+
+        self.assertEqual(decision.mode, "stopped")
+
+    def test_recovery_must_be_stable_before_point_goal_resumes(self) -> None:
+        gate = LocalizationRecoveryGate(grace_sec=5.0, recovery_confirm_sec=0.5)
+        gate.update(localization_ready=True, now_sec=1.0, failure_reason=None)
+        gate.update(localization_ready=False, now_sec=2.0, failure_reason="lost")
+        self.assertEqual(
+            gate.update(localization_ready=True, now_sec=3.0, failure_reason=None).mode,
+            "degraded",
+        )
+        self.assertEqual(
+            gate.update(localization_ready=True, now_sec=3.6, failure_reason=None).mode,
+            "tracking",
+        )
+
+    def test_recovery_after_safety_stop_remains_stopped_until_confirmed(self) -> None:
+        gate = LocalizationRecoveryGate(grace_sec=5.0, recovery_confirm_sec=0.5)
+        gate.update(localization_ready=True, now_sec=1.0, failure_reason=None)
+        gate.update(localization_ready=False, now_sec=2.0, failure_reason="lost")
+        self.assertEqual(
+            gate.update(localization_ready=False, now_sec=7.0, failure_reason="lost").mode,
+            "stopped",
+        )
+        self.assertEqual(
+            gate.update(localization_ready=True, now_sec=8.0, failure_reason=None).mode,
+            "recovering",
+        )
+        self.assertEqual(
+            gate.update(localization_ready=True, now_sec=8.6, failure_reason=None).mode,
+            "tracking",
+        )
+
+    def test_degraded_velocity_is_limited(self) -> None:
+        command = clamp_velocity_command(
+            VelocityCommand(linear_x_mps=0.3, angular_z_rps=-0.4),
+            max_linear_mps=0.08,
+            max_angular_rps=0.15,
+        )
+        self.assertAlmostEqual(command.linear_x_mps, 0.08)
+        self.assertAlmostEqual(command.angular_z_rps, -0.15)
 
 
 class _FakePublisher:

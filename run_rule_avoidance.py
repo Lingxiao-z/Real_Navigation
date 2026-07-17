@@ -125,6 +125,36 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Stop when point-goal localization input is older than this duration.",
     )
+    parser.add_argument(
+        "--localization-loss-grace-sec",
+        type=float,
+        default=5.0,
+        help="Continue limited target-free avoidance for this long after localization loss.",
+    )
+    parser.add_argument(
+        "--localization-recovery-confirm-sec",
+        type=float,
+        default=0.5,
+        help="Require recovered localization to remain valid before resuming the point goal.",
+    )
+    parser.add_argument(
+        "--degraded-max-linear-mps",
+        type=float,
+        default=0.08,
+        help="Maximum linear speed while localization is temporarily unavailable.",
+    )
+    parser.add_argument(
+        "--degraded-max-angular-rps",
+        type=float,
+        default=0.15,
+        help="Maximum angular speed while localization is temporarily unavailable.",
+    )
+    parser.add_argument(
+        "--max-goal-distance-m",
+        type=float,
+        default=100.0,
+        help="Reject coordinate goals farther from stella_start than this safety limit.",
+    )
     parser.add_argument("--rate-hz", type=float, default=10.0, help="ROS1 control loop rate.")
     return parser
 
@@ -140,6 +170,21 @@ def main() -> int:
         parser.error("Coordinate point-goal mode requires --ros1 for stella_vslam odometry.")
     if coordinate_goal is not None and float(args.localization_timeout_sec) <= 0.0:
         parser.error("--localization-timeout-sec must be positive.")
+    if coordinate_goal is not None and float(args.max_goal_distance_m) <= 0.0:
+        parser.error("--max-goal-distance-m must be positive.")
+    if coordinate_goal is not None and math.hypot(*coordinate_goal) > float(args.max_goal_distance_m):
+        parser.error(
+            f"Coordinate goal distance exceeds --max-goal-distance-m={args.max_goal_distance_m:g}."
+        )
+    if coordinate_goal is not None and float(args.localization_loss_grace_sec) < 0.0:
+        parser.error("--localization-loss-grace-sec cannot be negative.")
+    if coordinate_goal is not None and float(args.localization_recovery_confirm_sec) < 0.0:
+        parser.error("--localization-recovery-confirm-sec cannot be negative.")
+    if coordinate_goal is not None and (
+        float(args.degraded_max_linear_mps) < 0.0
+        or float(args.degraded_max_angular_rps) < 0.0
+    ):
+        parser.error("Degraded speed limits cannot be negative.")
     root = configure_import_paths(Path(__file__).resolve())
     output_dir = args.output_dir
     rule_overrides = None
@@ -196,6 +241,10 @@ def main() -> int:
             goal_x_m=None if coordinate_goal is None else coordinate_goal[0],
             goal_y_m=None if coordinate_goal is None else coordinate_goal[1],
             localization_timeout_sec=float(args.localization_timeout_sec),
+            localization_loss_grace_sec=float(args.localization_loss_grace_sec),
+            localization_recovery_confirm_sec=float(args.localization_recovery_confirm_sec),
+            degraded_max_linear_mps=float(args.degraded_max_linear_mps),
+            degraded_max_angular_rps=float(args.degraded_max_angular_rps),
             rate_hz=float(args.rate_hz),
         )
         _trace("ROS adapter ready; entering spin loop")

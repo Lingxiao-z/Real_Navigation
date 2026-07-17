@@ -154,6 +154,81 @@ def localization_stop_reason(
     return None
 
 
+@dataclass(frozen=True)
+class LocalizationRecoveryDecision:
+    mode: str
+    reason: str | None
+    loss_elapsed_sec: float
+
+
+class LocalizationRecoveryGate:
+    def __init__(self, *, grace_sec: float, recovery_confirm_sec: float) -> None:
+        self.grace_sec = max(float(grace_sec), 0.0)
+        self.recovery_confirm_sec = max(float(recovery_confirm_sec), 0.0)
+        self._had_tracking = False
+        self._loss_started_at: float | None = None
+        self._recovery_started_at: float | None = None
+
+    def update(
+        self,
+        *,
+        localization_ready: bool,
+        now_sec: float,
+        failure_reason: str | None,
+    ) -> LocalizationRecoveryDecision:
+        now_sec = float(now_sec)
+        if localization_ready:
+            if not self._had_tracking:
+                self._had_tracking = True
+                return LocalizationRecoveryDecision("tracking", None, 0.0)
+            if self._loss_started_at is None:
+                return LocalizationRecoveryDecision("tracking", None, 0.0)
+            if self._recovery_started_at is None:
+                self._recovery_started_at = now_sec
+            loss_elapsed_sec = max(0.0, now_sec - self._loss_started_at)
+            if now_sec - self._recovery_started_at < self.recovery_confirm_sec:
+                if loss_elapsed_sec >= self.grace_sec:
+                    return LocalizationRecoveryDecision(
+                        "recovering", "stella_recovery_confirming", loss_elapsed_sec
+                    )
+                return LocalizationRecoveryDecision(
+                    "degraded", "stella_recovery_confirming", loss_elapsed_sec
+                )
+            self._loss_started_at = None
+            self._recovery_started_at = None
+            return LocalizationRecoveryDecision("tracking", None, 0.0)
+
+        self._recovery_started_at = None
+        if not self._had_tracking:
+            return LocalizationRecoveryDecision(
+                "waiting", failure_reason or "waiting_for_stella_localization", 0.0
+            )
+        if self._loss_started_at is None:
+            self._loss_started_at = now_sec
+        loss_elapsed_sec = max(0.0, now_sec - self._loss_started_at)
+        if loss_elapsed_sec < self.grace_sec:
+            return LocalizationRecoveryDecision(
+                "degraded", failure_reason or "stella_localization_lost", loss_elapsed_sec
+            )
+        return LocalizationRecoveryDecision(
+            "stopped", failure_reason or "stella_localization_lost", loss_elapsed_sec
+        )
+
+
+def clamp_velocity_command(
+    command: VelocityCommand,
+    *,
+    max_linear_mps: float,
+    max_angular_rps: float,
+) -> VelocityCommand:
+    max_linear_mps = max(float(max_linear_mps), 0.0)
+    max_angular_rps = max(float(max_angular_rps), 0.0)
+    return VelocityCommand(
+        linear_x_mps=float(np.clip(command.linear_x_mps, -max_linear_mps, max_linear_mps)),
+        angular_z_rps=float(np.clip(command.angular_z_rps, -max_angular_rps, max_angular_rps)),
+    )
+
+
 class Ros1RuleAvoidanceNode:
     """ROS1 adapter for the rule-based runtime.
 
@@ -172,6 +247,10 @@ class Ros1RuleAvoidanceNode:
         goal_x_m: float | None = None,
         goal_y_m: float | None = None,
         localization_timeout_sec: float = 1.0,
+        localization_loss_grace_sec: float = 5.0,
+        localization_recovery_confirm_sec: float = 0.5,
+        degraded_max_linear_mps: float = 0.08,
+        degraded_max_angular_rps: float = 0.15,
         rate_hz: float = 10.0,
     ) -> None:
         coordinate_goal = resolve_optional_coordinate_goal(goal_x_m, goal_y_m)
@@ -195,6 +274,16 @@ class Ros1RuleAvoidanceNode:
         self.localization_timeout_sec = float(localization_timeout_sec)
         if self.coordinate_goal is not None and self.localization_timeout_sec <= 0.0:
             raise ValueError("localization_timeout_sec must be positive.")
+        self.localization_loss_grace_sec = max(float(localization_loss_grace_sec), 0.0)
+        self.localization_recovery_confirm_sec = max(
+            float(localization_recovery_confirm_sec), 0.0
+        )
+        self.degraded_max_linear_mps = max(float(degraded_max_linear_mps), 0.0)
+        self.degraded_max_angular_rps = max(float(degraded_max_angular_rps), 0.0)
+        self._localization_recovery_gate = LocalizationRecoveryGate(
+            grace_sec=self.localization_loss_grace_sec,
+            recovery_confirm_sec=self.localization_recovery_confirm_sec,
+        )
         self.rate_hz = float(rate_hz)
         self._lock = threading.Lock()
         self._image: np.ndarray | None = None
@@ -210,6 +299,7 @@ class Ros1RuleAvoidanceNode:
         self._last_wait_new_frame_log_time = 0.0
         self._compute_count = 0
         self._last_stop_reason: str | None = None
+        self._last_localization_mode: str | None = None
 
         self._image_sub = rospy.Subscriber(topics.image, Image, self._image_callback, queue_size=1)
         self._camera_info_sub = rospy.Subscriber(
@@ -251,7 +341,10 @@ class Ros1RuleAvoidanceNode:
                 "coordinate point-goal enabled "
                 f"goal=({self.coordinate_goal[0]:.3f}, {self.coordinate_goal[1]:.3f}) "
                 f"odometry={topics.odometry} localization_status={topics.localization_status} "
-                f"timeout_sec={self.localization_timeout_sec:.3f}"
+                f"timeout_sec={self.localization_timeout_sec:.3f} "
+                f"loss_grace_sec={self.localization_loss_grace_sec:.3f} "
+                f"degraded_limits=({self.degraded_max_linear_mps:.3f}mps, "
+                f"{self.degraded_max_angular_rps:.3f}rps)"
             )
 
     def _image_callback(self, message: Any) -> None:
@@ -357,6 +450,8 @@ class Ros1RuleAvoidanceNode:
         frame_id: int,
         pose: dict[str, float] | None,
         localization_status: dict[str, Any] | None,
+        localization_mode: str = "stopped",
+        loss_elapsed_sec: float = 0.0,
     ) -> None:
         goal_x_m, goal_y_m = self.coordinate_goal
         metadata = {
@@ -368,9 +463,14 @@ class Ros1RuleAvoidanceNode:
             "goal_y_m": float(goal_y_m),
             "robot_pose": pose,
             "localization_ready": False,
+            "localization_mode": str(localization_mode),
+            "localization_loss_elapsed_sec": float(loss_elapsed_sec),
+            "localization_loss_grace_sec": float(self.localization_loss_grace_sec),
             "localization_tracking_state": None
             if localization_status is None
             else localization_status.get("tracking_state"),
+            "point_goal_suspended": True,
+            "degraded_speed_limited": False,
             "safety_stop_reason": str(reason),
             "ros_frame_id": int(frame_id),
             "linear_x_mps": 0.0,
@@ -403,6 +503,7 @@ class Ros1RuleAvoidanceNode:
                 localization_status_received_at,
             ) = self._snapshot()
             coordinate_goal_state = None
+            localization_decision = None
             if self.coordinate_goal is not None:
                 now = time.monotonic()
                 pose_age_sec = None if pose_received_at is None else max(0.0, now - pose_received_at)
@@ -411,27 +512,42 @@ class Ros1RuleAvoidanceNode:
                     if localization_status_received_at is None
                     else max(0.0, now - localization_status_received_at)
                 )
-                stop_reason = localization_stop_reason(
+                health_reason = localization_stop_reason(
                     pose=pose,
                     pose_age_sec=pose_age_sec,
                     status=localization_status,
                     status_age_sec=status_age_sec,
                     timeout_sec=self.localization_timeout_sec,
                 )
-                if stop_reason is not None:
+                localization_decision = self._localization_recovery_gate.update(
+                    localization_ready=health_reason is None,
+                    now_sec=now,
+                    failure_reason=health_reason,
+                )
+                if localization_decision.mode != self._last_localization_mode:
+                    _trace(
+                        "localization control mode changed "
+                        f"mode={localization_decision.mode} "
+                        f"reason={localization_decision.reason}"
+                    )
+                    self._last_localization_mode = localization_decision.mode
+                if localization_decision.mode in {"waiting", "recovering", "stopped"}:
                     self._publish_coordinate_stop(
-                        reason=stop_reason,
+                        reason=localization_decision.reason or "stella_localization_unavailable",
                         frame_id=frame_id,
                         pose=pose,
                         localization_status=localization_status,
+                        localization_mode=localization_decision.mode,
+                        loss_elapsed_sec=localization_decision.loss_elapsed_sec,
                     )
                     rate.sleep()
                     continue
-                coordinate_goal_state = coordinate_goal_from_pose(
-                    goal_x_m=self.coordinate_goal[0],
-                    goal_y_m=self.coordinate_goal[1],
-                    current_pose=pose,
-                )
+                if localization_decision.mode == "tracking":
+                    coordinate_goal_state = coordinate_goal_from_pose(
+                        goal_x_m=self.coordinate_goal[0],
+                        goal_y_m=self.coordinate_goal[1],
+                        current_pose=pose,
+                    )
             if image is None:
                 if self.coordinate_goal is not None:
                     self._publish_coordinate_stop(
@@ -450,7 +566,8 @@ class Ros1RuleAvoidanceNode:
                 rate.sleep()
                 continue
             if self.coordinate_goal is not None and self._last_stop_reason is not None:
-                _trace("point-goal inputs ready; control resumed")
+                mode = "tracking" if localization_decision is None else localization_decision.mode
+                _trace(f"control output resumed localization_mode={mode}")
                 self._last_stop_reason = None
             if frame_id == last_frame_id:
                 now = time.perf_counter()
@@ -472,6 +589,10 @@ class Ros1RuleAvoidanceNode:
                 )
             start = time.perf_counter()
             try:
+                degraded_localization = (
+                    localization_decision is not None
+                    and localization_decision.mode == "degraded"
+                )
                 resolved_goal_heading_rad = (
                     self.goal_heading_rad
                     if coordinate_goal_state is None
@@ -487,7 +608,7 @@ class Ros1RuleAvoidanceNode:
                     goal_heading_rad=resolved_goal_heading_rad,
                     goal_distance_m=resolved_goal_distance_m,
                     camera_info=camera_info,
-                    point_goal_active=self.point_goal_active,
+                    point_goal_active=self.point_goal_active and not degraded_localization,
                 )
             except Exception as exc:
                 self.rospy.logerr("OmniGuard rule avoidance failed: %s", exc)
@@ -503,19 +624,52 @@ class Ros1RuleAvoidanceNode:
             metadata = decision.to_dict()
             metadata["ros_frame_id"] = int(frame_id)
             metadata["ros_loop_sec"] = float(time.perf_counter() - start)
+            published_command = decision.command
             if coordinate_goal_state is not None:
                 metadata.update(coordinate_goal_state)
                 metadata["localization_ready"] = True
                 metadata["localization_tracking_state"] = localization_status.get("tracking_state")
                 metadata["localization_pose_age_sec"] = float(pose_age_sec)
                 metadata["localization_status_age_sec"] = float(status_age_sec)
-            self._cmd_vel_pub.publish(twist_from_command(decision.command))
+                metadata["localization_mode"] = "tracking"
+                metadata["point_goal_suspended"] = False
+            elif localization_decision is not None and localization_decision.mode == "degraded":
+                published_command = clamp_velocity_command(
+                    decision.command,
+                    max_linear_mps=self.degraded_max_linear_mps,
+                    max_angular_rps=self.degraded_max_angular_rps,
+                )
+                metadata.update(
+                    {
+                        "task_mode": "point_goal_degraded_rule_avoidance",
+                        "target_required": True,
+                        "world_coordinate_required": True,
+                        "goal_x_m": float(self.coordinate_goal[0]),
+                        "goal_y_m": float(self.coordinate_goal[1]),
+                        "point_goal_suspended": True,
+                        "localization_ready": False,
+                        "localization_mode": "degraded",
+                        "localization_tracking_state": None
+                        if localization_status is None
+                        else localization_status.get("tracking_state"),
+                        "localization_loss_reason": localization_decision.reason,
+                        "localization_loss_elapsed_sec": float(
+                            localization_decision.loss_elapsed_sec
+                        ),
+                        "localization_loss_grace_sec": float(
+                            self.localization_loss_grace_sec
+                        ),
+                        "degraded_speed_limited": True,
+                    }
+                )
+            metadata.update(published_command.to_dict())
+            self._cmd_vel_pub.publish(twist_from_command(published_command))
             self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
             if trace_this_frame:
                 _trace(
                     "published command "
-                    f"linear={decision.command.linear_x_mps:.3f} "
-                    f"angular={decision.command.angular_z_rps:.3f} "
+                    f"linear={published_command.linear_x_mps:.3f} "
+                    f"angular={published_command.angular_z_rps:.3f} "
                     f"loop_sec={metadata['ros_loop_sec']:.3f}"
                 )
             rate.sleep()
