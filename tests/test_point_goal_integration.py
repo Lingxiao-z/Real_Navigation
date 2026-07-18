@@ -222,6 +222,7 @@ def fake_ros_modules():
     std_msgs = types.ModuleType("std_msgs")
     std_msgs_msg = types.ModuleType("std_msgs.msg")
     std_msgs_msg.String = _FakeString
+    std_msgs_msg.Float64 = _FakeString
     nav_msgs = types.ModuleType("nav_msgs")
     nav_msgs_msg = types.ModuleType("nav_msgs.msg")
     nav_msgs_msg.Odometry = type("Odometry", (), {})
@@ -249,6 +250,7 @@ class RosSubscriptionSwitchTest(unittest.TestCase):
             cmd_vel="/cmd_vel",
             status="/omniguard/status",
             localization_status="/stella_vslam/status",
+            point_goal_distance="/omniguard/point_goal_distance",
         )
 
     def test_target_free_mode_does_not_subscribe_to_stella(self) -> None:
@@ -314,6 +316,37 @@ class RosSubscriptionSwitchTest(unittest.TestCase):
         self.assertFalse(runtime.point_goal_active)
         self.assertAlmostEqual(command.linear.x, 0.4)
         self.assertAlmostEqual(command.angular.z, 0.3)
+        self.assertEqual(node._goal_distance_pub.messages, [])
+
+    def test_tracking_publishes_remaining_goal_distance(self) -> None:
+        class Runtime:
+            def compute(self, image: object, **kwargs: object):
+                command = VelocityCommand(linear_x_mps=0.4, angular_z_rps=0.0)
+                return types.SimpleNamespace(command=command, to_dict=command.to_dict)
+
+        with fake_ros_modules():
+            node = Ros1RuleAvoidanceNode(
+                runtime=Runtime(),
+                topics=self.topics,
+                goal_x_m=20.0,
+                goal_y_m=0.0,
+            )
+            now = time.monotonic()
+            node._image = object()
+            node._frame_id = 1
+            node._pose = {"x_m": 5.0, "y_m": 0.0, "z_m": 0.0, "yaw_rad": 0.0}
+            node._pose_received_at = now
+            node._localization_status = {
+                "tracking_state": "Tracking",
+                "pose_valid": True,
+                "origin_initialized": True,
+            }
+            node._localization_status_received_at = now
+
+            node.spin()
+
+        distance = node._goal_distance_pub.messages[-1]
+        self.assertAlmostEqual(distance.data, 15.0)
 
 
 if __name__ == "__main__":

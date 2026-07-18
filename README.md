@@ -16,6 +16,14 @@
 目标收敛。启动入口会拒绝距离 `stella_start` 超过 `--max-goal-distance-m`（默认
 `100 m`）的目标，避免误输入超大坐标。
 
+坐标目标模式会在定位有效时把机器人到目标的剩余米制距离实时发布到
+`/omniguard/point_goal_distance`（`std_msgs/Float64`），并每秒在算法终端打印一次。
+定位不可用期间不发布虚假的距离值；可用下面的命令监控：
+
+```bash
+rostopic echo /omniguard/point_goal_distance
+```
+
 启动脚本会把本目录内的 `deployment/src`、`train`、`diffusion_policy` 和 `third_party/unified-depth-processor` 加入 `sys.path`。
 
 ## 目录结构

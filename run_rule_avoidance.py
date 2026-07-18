@@ -120,6 +120,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="stella_vslam JSON status input used only in coordinate point-goal mode.",
     )
     parser.add_argument(
+        "--goal-distance-topic",
+        default="/omniguard/point_goal_distance",
+        help="ROS1 std_msgs/Float64 output for the remaining coordinate-goal distance.",
+    )
+    parser.add_argument(
         "--localization-timeout-sec",
         type=float,
         default=1.0,
@@ -209,6 +214,7 @@ def main() -> int:
                 cmd_vel=args.cmd_vel_topic,
                 status=args.status_topic,
                 localization_status=args.localization_status_topic,
+                point_goal_distance=args.goal_distance_topic,
             ),
             goal_heading_rad=goal_heading_rad,
             goal_distance_m=float(explore_distance_m),

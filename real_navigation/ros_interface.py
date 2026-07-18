@@ -31,6 +31,7 @@ class RosTopicConfig:
     cmd_vel: str = "/cmd_vel"
     status: str = "/omniguard/status"
     localization_status: str = "/stella_vslam/status"
+    point_goal_distance: str = "/omniguard/point_goal_distance"
 
 
 def camera_info_message_to_dict(message: Any) -> dict[str, Any]:
@@ -232,12 +233,13 @@ class Ros1RuleAvoidanceNode:
             import rospy
             from geometry_msgs.msg import Twist
             from sensor_msgs.msg import CameraInfo, Image
-            from std_msgs.msg import String
+            from std_msgs.msg import Float64, String
         except ModuleNotFoundError as exc:
             raise RuntimeError("ROS1 Python packages are required for Ros1RuleAvoidanceNode.") from exc
 
         self.rospy = rospy
         self.Twist = Twist
+        self.Float64 = Float64
         self.String = String
         self.runtime = runtime
         self.topics = topics
@@ -270,6 +272,7 @@ class Ros1RuleAvoidanceNode:
         self._compute_count = 0
         self._last_stop_reason: str | None = None
         self._last_localization_mode: str | None = None
+        self._last_goal_distance_log_time = 0.0
 
         self._image_sub = rospy.Subscriber(topics.image, Image, self._image_callback, queue_size=1)
         self._camera_info_sub = rospy.Subscriber(
@@ -295,9 +298,15 @@ class Ros1RuleAvoidanceNode:
                 self._localization_status_callback,
                 queue_size=1,
             )
+            self._goal_distance_pub = rospy.Publisher(
+                topics.point_goal_distance,
+                Float64,
+                queue_size=1,
+            )
         else:
             self._odom_sub = None
             self._localization_status_sub = None
+            self._goal_distance_pub = None
         self._cmd_vel_pub = rospy.Publisher(topics.cmd_vel, Twist, queue_size=1)
         self._status_pub = rospy.Publisher(topics.status, String, queue_size=1)
         rospy.on_shutdown(self._shutdown_callback)
@@ -311,6 +320,7 @@ class Ros1RuleAvoidanceNode:
                 "coordinate point-goal enabled "
                 f"goal=({self.coordinate_goal[0]:.3f}, {self.coordinate_goal[1]:.3f}) "
                 f"odometry={topics.odometry} localization_status={topics.localization_status} "
+                f"distance_topic={topics.point_goal_distance} "
                 f"timeout_sec={self.localization_timeout_sec:.3f} "
                 f"recovery_confirm_sec={self.localization_recovery_confirm_sec:.3f}"
             )
@@ -599,6 +609,12 @@ class Ros1RuleAvoidanceNode:
                 metadata["localization_status_age_sec"] = float(status_age_sec)
                 metadata["localization_mode"] = "tracking"
                 metadata["point_goal_suspended"] = False
+                goal_distance_m = float(coordinate_goal_state["goal_distance_m"])
+                self._goal_distance_pub.publish(self.Float64(data=goal_distance_m))
+                now = time.monotonic()
+                if now - self._last_goal_distance_log_time >= 1.0:
+                    _trace(f"point-goal distance remaining_m={goal_distance_m:.3f}")
+                    self._last_goal_distance_log_time = now
             elif localization_decision is not None and localization_decision.mode == "avoidance_only":
                 metadata.update(
                     {

@@ -156,6 +156,7 @@ python run_rule_avoidance.py --ros1 \
   --odometry-topic /stella_vslam/odom \
   --localization-status-topic /stella_vslam/status \
   --localization-timeout-sec 1.0
+  --goal-distance-topic /omniguard/point_goal_distance \
 ```
 
 坐标系为 `stella_start`：`x` 正方向是机器人启动时的正前方，`y` 正方向是启动时的左侧。只提供 `goal-x-m` 或只提供 `goal-y-m` 会直接拒绝启动；定位从未成功时保持零速度等待，定位曾成功后再丢失时暂停坐标目标并以正常速度持续执行无目标规则避障，定位稳定恢复后继续坐标导航。
