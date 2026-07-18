@@ -197,7 +197,7 @@ class LocalizationRecoveryGate:
         self._recovery_started_at = None
         if not self._had_tracking:
             return LocalizationRecoveryDecision(
-                "waiting", failure_reason or "waiting_for_stella_localization", 0.0
+                "avoidance_only", failure_reason or "waiting_for_stella_localization", 0.0
             )
         if self._loss_started_at is None:
             self._loss_started_at = now_sec

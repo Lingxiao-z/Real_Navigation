@@ -118,14 +118,14 @@ class LocalizationHealthTest(unittest.TestCase):
 
 
 class LocalizationRecoveryGateTest(unittest.TestCase):
-    def test_initial_missing_localization_waits_without_motion(self) -> None:
+    def test_initial_missing_localization_keeps_normal_avoidance_active(self) -> None:
         gate = LocalizationRecoveryGate(recovery_confirm_sec=0.5)
         decision = gate.update(
             localization_ready=False,
             now_sec=10.0,
             failure_reason="waiting_for_stella_odometry",
         )
-        self.assertEqual(decision.mode, "waiting")
+        self.assertEqual(decision.mode, "avoidance_only")
 
     def test_tracking_loss_keeps_avoidance_active_without_time_limit(self) -> None:
         gate = LocalizationRecoveryGate(recovery_confirm_sec=0.5)
