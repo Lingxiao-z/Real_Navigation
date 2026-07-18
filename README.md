@@ -5,17 +5,16 @@
 当前主流程和可选扩展如下：
 
 - **规则式无目标探索**：RGB 图像 + CameraInfo -> traversability / 局部 ESDF -> 在视野候选方向里选择更安全的方向 -> `cmd_vel`。
-- **规则式坐标目标扩展**：在同一套局部 ESDF 避障上，根据 `/stella_vslam/odom` 实时更新目标方向和距离；短时定位丢失时暂停目标打分并限速执行无目标避障，重定位后恢复，超过宽限时间才停车。
+- **规则式坐标目标扩展**：在同一套局部 ESDF 避障上，根据 `/stella_vslam/odom` 实时更新目标方向和距离；定位丢失时暂停目标打分，并以正常规则避障速度持续执行无目标避障，重定位后恢复坐标目标。
 - **扩散式无目标探索**：RGB 图像上下文 -> NoMaD/NaviDiffusor 的 no-goal/goal-mask 条件 -> 可选 ESDF guidance 避开风险轨迹 -> `cmd_vel`。
 
 这里的 `goal_masked` 只是扩散模型接口里的“忽略 goal 输入”实现方式，不表示需要 image goal。
 
-坐标目标模式默认允许 stella_vslam 短时丢失 `5 s`。降级期间线速度限制为
-`0.08 m/s`，角速度限制为 `0.15 rad/s`，并在定位连续恢复 `0.5 s` 后重新启用
-point goal。对应参数是 `--localization-loss-grace-sec`、
-`--degraded-max-linear-mps`、`--degraded-max-angular-rps` 和
-`--localization-recovery-confirm-sec`。启动入口还会拒绝距离 `stella_start`
-超过 `--max-goal-distance-m`（默认 `100 m`）的目标，避免误输入超大坐标。
+坐标目标模式在 stella_vslam 丢失后不会设置额外的时间或速度限制，而是持续使用
+`omniguard_rule.navigation.polar_esdf` 的正常控制速度执行无目标规则避障。定位连续恢复
+`0.5 s` 后重新启用 point goal。若定位长期不恢复，机器人仍会避障运动，但无法向坐标
+目标收敛。启动入口会拒绝距离 `stella_start` 超过 `--max-goal-distance-m`（默认
+`100 m`）的目标，避免误输入超大坐标。
 
 启动脚本会把本目录内的 `deployment/src`、`train`、`diffusion_policy` 和 `third_party/unified-depth-processor` 加入 `sys.path`。
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 import types
 import unittest
 from contextlib import contextmanager
@@ -16,8 +17,7 @@ from real_navigation.ros_interface import (
     LocalizationRecoveryGate,
     Ros1RuleAvoidanceNode,
     RosTopicConfig,
-    clamp_velocity_command,
-    localization_stop_reason,
+    localization_unavailable_reason,
 )
 from run_rule_avoidance import build_parser
 
@@ -72,7 +72,7 @@ class LocalizationHealthTest(unittest.TestCase):
         }
 
     def test_tracking_inputs_are_accepted(self) -> None:
-        reason = localization_stop_reason(
+        reason = localization_unavailable_reason(
             pose=self.pose,
             pose_age_sec=0.1,
             status=self.status,
@@ -81,9 +81,9 @@ class LocalizationHealthTest(unittest.TestCase):
         )
         self.assertIsNone(reason)
 
-    def test_missing_or_stale_inputs_stop(self) -> None:
+    def test_missing_or_stale_inputs_are_unavailable(self) -> None:
         self.assertEqual(
-            localization_stop_reason(
+            localization_unavailable_reason(
                 pose=None,
                 pose_age_sec=None,
                 status=self.status,
@@ -93,7 +93,7 @@ class LocalizationHealthTest(unittest.TestCase):
             "waiting_for_stella_odometry",
         )
         self.assertEqual(
-            localization_stop_reason(
+            localization_unavailable_reason(
                 pose=self.pose,
                 pose_age_sec=1.1,
                 status=self.status,
@@ -103,10 +103,10 @@ class LocalizationHealthTest(unittest.TestCase):
             "stella_odometry_timeout",
         )
 
-    def test_lost_tracking_stops(self) -> None:
+    def test_lost_tracking_is_unavailable(self) -> None:
         status = dict(self.status, tracking_state="Lost", pose_valid=False)
         self.assertEqual(
-            localization_stop_reason(
+            localization_unavailable_reason(
                 pose=self.pose,
                 pose_age_sec=0.1,
                 status=status,
@@ -118,8 +118,8 @@ class LocalizationHealthTest(unittest.TestCase):
 
 
 class LocalizationRecoveryGateTest(unittest.TestCase):
-    def test_initial_missing_localization_waits_without_degraded_motion(self) -> None:
-        gate = LocalizationRecoveryGate(grace_sec=5.0, recovery_confirm_sec=0.5)
+    def test_initial_missing_localization_waits_without_motion(self) -> None:
+        gate = LocalizationRecoveryGate(recovery_confirm_sec=0.5)
         decision = gate.update(
             localization_ready=False,
             now_sec=10.0,
@@ -127,78 +127,39 @@ class LocalizationRecoveryGateTest(unittest.TestCase):
         )
         self.assertEqual(decision.mode, "waiting")
 
-    def test_tracking_loss_enters_degraded_mode_then_stops(self) -> None:
-        gate = LocalizationRecoveryGate(grace_sec=5.0, recovery_confirm_sec=0.5)
+    def test_tracking_loss_keeps_avoidance_active_without_time_limit(self) -> None:
+        gate = LocalizationRecoveryGate(recovery_confirm_sec=0.5)
         self.assertEqual(
             gate.update(localization_ready=True, now_sec=10.0, failure_reason=None).mode,
             "tracking",
         )
-        degraded = gate.update(
+        lost = gate.update(
             localization_ready=False,
             now_sec=11.0,
             failure_reason="stella_tracking_not_ready",
         )
-        self.assertEqual(degraded.mode, "degraded")
+        self.assertEqual(lost.mode, "avoidance_only")
         self.assertEqual(
             gate.update(
                 localization_ready=False,
-                now_sec=16.0,
+                now_sec=1016.0,
                 failure_reason="stella_odometry_timeout",
             ).mode,
-            "stopped",
+            "avoidance_only",
         )
-
-    def test_zero_grace_stops_on_first_tracking_failure(self) -> None:
-        gate = LocalizationRecoveryGate(grace_sec=0.0, recovery_confirm_sec=0.5)
-        gate.update(localization_ready=True, now_sec=1.0, failure_reason=None)
-
-        decision = gate.update(
-            localization_ready=False,
-            now_sec=2.0,
-            failure_reason="stella_tracking_not_ready",
-        )
-
-        self.assertEqual(decision.mode, "stopped")
 
     def test_recovery_must_be_stable_before_point_goal_resumes(self) -> None:
-        gate = LocalizationRecoveryGate(grace_sec=5.0, recovery_confirm_sec=0.5)
+        gate = LocalizationRecoveryGate(recovery_confirm_sec=0.5)
         gate.update(localization_ready=True, now_sec=1.0, failure_reason=None)
         gate.update(localization_ready=False, now_sec=2.0, failure_reason="lost")
         self.assertEqual(
             gate.update(localization_ready=True, now_sec=3.0, failure_reason=None).mode,
-            "degraded",
+            "avoidance_only",
         )
         self.assertEqual(
             gate.update(localization_ready=True, now_sec=3.6, failure_reason=None).mode,
             "tracking",
         )
-
-    def test_recovery_after_safety_stop_remains_stopped_until_confirmed(self) -> None:
-        gate = LocalizationRecoveryGate(grace_sec=5.0, recovery_confirm_sec=0.5)
-        gate.update(localization_ready=True, now_sec=1.0, failure_reason=None)
-        gate.update(localization_ready=False, now_sec=2.0, failure_reason="lost")
-        self.assertEqual(
-            gate.update(localization_ready=False, now_sec=7.0, failure_reason="lost").mode,
-            "stopped",
-        )
-        self.assertEqual(
-            gate.update(localization_ready=True, now_sec=8.0, failure_reason=None).mode,
-            "recovering",
-        )
-        self.assertEqual(
-            gate.update(localization_ready=True, now_sec=8.6, failure_reason=None).mode,
-            "tracking",
-        )
-
-    def test_degraded_velocity_is_limited(self) -> None:
-        command = clamp_velocity_command(
-            VelocityCommand(linear_x_mps=0.3, angular_z_rps=-0.4),
-            max_linear_mps=0.08,
-            max_angular_rps=0.15,
-        )
-        self.assertAlmostEqual(command.linear_x_mps, 0.08)
-        self.assertAlmostEqual(command.angular_z_rps, -0.15)
-
 
 class _FakePublisher:
     def __init__(self, topic: str) -> None:
@@ -215,6 +176,7 @@ class _FakeRospy(types.ModuleType):
         self.subscriber_topics: list[str] = []
         self.publishers: list[_FakePublisher] = []
         self.shutdown_callbacks: list[object] = []
+        self.shutdown_checks = 0
 
     def Subscriber(self, topic: str, message_type: object, callback: object, queue_size: int):
         self.subscriber_topics.append(topic)
@@ -228,9 +190,18 @@ class _FakeRospy(types.ModuleType):
     def on_shutdown(self, callback: object) -> None:
         self.shutdown_callbacks.append(callback)
 
+    def Rate(self, rate_hz: float):
+        return types.SimpleNamespace(sleep=lambda: None)
+
+    def is_shutdown(self) -> bool:
+        self.shutdown_checks += 1
+        return self.shutdown_checks > 1
+
 
 class _FakeTwist:
-    pass
+    def __init__(self) -> None:
+        self.linear = types.SimpleNamespace(x=0.0)
+        self.angular = types.SimpleNamespace(z=0.0)
 
 
 class _FakeString:
@@ -301,6 +272,48 @@ class RosSubscriptionSwitchTest(unittest.TestCase):
         )
         self.assertIsNotNone(node._odom_sub)
         self.assertIsNotNone(node._localization_status_sub)
+
+    def test_tracking_loss_publishes_unmodified_normal_speed_command(self) -> None:
+        class Runtime:
+            def __init__(self) -> None:
+                self.point_goal_active: bool | None = None
+
+            def compute(self, image: object, **kwargs: object):
+                self.point_goal_active = bool(kwargs["point_goal_active"])
+                command = VelocityCommand(linear_x_mps=0.4, angular_z_rps=0.3)
+                return types.SimpleNamespace(command=command, to_dict=command.to_dict)
+
+        runtime = Runtime()
+        with fake_ros_modules():
+            node = Ros1RuleAvoidanceNode(
+                runtime=runtime,
+                topics=self.topics,
+                goal_x_m=20.0,
+                goal_y_m=0.0,
+            )
+            now = time.monotonic()
+            node._localization_recovery_gate.update(
+                localization_ready=True,
+                now_sec=now,
+                failure_reason=None,
+            )
+            node._image = object()
+            node._frame_id = 1
+            node._pose = {"x_m": 0.0, "y_m": 0.0, "z_m": 0.0, "yaw_rad": 0.0}
+            node._pose_received_at = now
+            node._localization_status = {
+                "tracking_state": "Lost",
+                "pose_valid": False,
+                "origin_initialized": True,
+            }
+            node._localization_status_received_at = now
+
+            node.spin()
+
+        command = node._cmd_vel_pub.messages[-1]
+        self.assertFalse(runtime.point_goal_active)
+        self.assertAlmostEqual(command.linear.x, 0.4)
+        self.assertAlmostEqual(command.angular.z, 0.3)
 
 
 if __name__ == "__main__":
