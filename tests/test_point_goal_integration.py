@@ -116,6 +116,23 @@ class LocalizationHealthTest(unittest.TestCase):
             "stella_tracking_not_ready",
         )
 
+    def test_explicit_wheel_fallback_is_accepted_during_visual_loss(self) -> None:
+        status = dict(
+            self.status,
+            tracking_state="Lost",
+            pose_valid=True,
+            navigation_mode="wheel_odometry_fallback",
+        )
+        self.assertIsNone(
+            localization_unavailable_reason(
+                pose=self.pose,
+                pose_age_sec=0.1,
+                status=status,
+                status_age_sec=0.1,
+                timeout_sec=1.0,
+            )
+        )
+
 
 class LocalizationRecoveryGateTest(unittest.TestCase):
     def test_initial_missing_localization_keeps_normal_avoidance_active(self) -> None:
@@ -345,6 +362,43 @@ class RosSubscriptionSwitchTest(unittest.TestCase):
 
             node.spin()
 
+        distance = node._goal_distance_pub.messages[-1]
+        self.assertAlmostEqual(distance.data, 15.0)
+
+    def test_wheel_fallback_keeps_point_goal_active(self) -> None:
+        class Runtime:
+            def __init__(self) -> None:
+                self.point_goal_active: bool | None = None
+
+            def compute(self, image: object, **kwargs: object):
+                self.point_goal_active = bool(kwargs["point_goal_active"])
+                command = VelocityCommand(linear_x_mps=0.4, angular_z_rps=0.0)
+                return types.SimpleNamespace(command=command, to_dict=command.to_dict)
+
+        runtime = Runtime()
+        with fake_ros_modules():
+            node = Ros1RuleAvoidanceNode(
+                runtime=runtime,
+                topics=self.topics,
+                goal_x_m=20.0,
+                goal_y_m=0.0,
+            )
+            now = time.monotonic()
+            node._image = object()
+            node._frame_id = 1
+            node._pose = {"x_m": 5.0, "y_m": 0.0, "z_m": 0.0, "yaw_rad": 0.0}
+            node._pose_received_at = now
+            node._localization_status = {
+                "tracking_state": "Lost",
+                "pose_valid": True,
+                "origin_initialized": True,
+                "navigation_mode": "wheel_odometry_fallback",
+            }
+            node._localization_status_received_at = now
+
+            node.spin()
+
+        self.assertTrue(runtime.point_goal_active)
         distance = node._goal_distance_pub.messages[-1]
         self.assertAlmostEqual(distance.data, 15.0)
 

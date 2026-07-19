@@ -146,7 +146,9 @@ def localization_unavailable_reason(
         return "stella_odometry_timeout"
     if status_age_sec > float(timeout_sec):
         return "stella_status_timeout"
-    if str(status.get("tracking_state", "")) != "Tracking":
+    tracking_state = str(status.get("tracking_state", ""))
+    navigation_mode = str(status.get("navigation_mode", ""))
+    if tracking_state != "Tracking" and navigation_mode != "wheel_odometry_fallback":
         return "stella_tracking_not_ready"
     if not bool(status.get("pose_valid", False)):
         return "stella_pose_invalid"
@@ -605,6 +607,9 @@ class Ros1RuleAvoidanceNode:
                 metadata.update(coordinate_goal_state)
                 metadata["localization_ready"] = True
                 metadata["localization_tracking_state"] = localization_status.get("tracking_state")
+                metadata["localization_navigation_mode"] = localization_status.get(
+                    "navigation_mode"
+                )
                 metadata["localization_pose_age_sec"] = float(pose_age_sec)
                 metadata["localization_status_age_sec"] = float(status_age_sec)
                 metadata["localization_mode"] = "tracking"
