@@ -137,6 +137,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Require recovered localization to remain valid before resuming the point goal.",
     )
     parser.add_argument(
+        "--point-goal-pose-source",
+        choices=("stella", "cmd_vel_integrated"),
+        default="stella",
+        help=(
+            "Pose source for coordinate point-goal mode. Use cmd_vel_integrated to estimate "
+            "startup-relative pose from commands published by this node without stella_vslam."
+        ),
+    )
+    parser.add_argument(
+        "--cmd-vel-integrated-linear-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Distance scale for cmd_vel_integrated mode. If a 5 m goal physically travels "
+            "about 3 m, use 0.6."
+        ),
+    )
+    parser.add_argument(
+        "--cmd-vel-integrated-angular-scale",
+        type=float,
+        default=1.0,
+        help="Yaw scale for cmd_vel_integrated mode. Use 0.0 to ignore commanded yaw in the pose estimate.",
+    )
+    parser.add_argument(
         "--max-goal-distance-m",
         type=float,
         default=100.0,
@@ -154,8 +178,12 @@ def main() -> int:
     except ValueError as exc:
         parser.error(str(exc))
     if coordinate_goal is not None and not args.ros1:
-        parser.error("Coordinate point-goal mode requires --ros1 for stella_vslam odometry.")
-    if coordinate_goal is not None and float(args.localization_timeout_sec) <= 0.0:
+        parser.error("Coordinate point-goal mode requires --ros1.")
+    if (
+        coordinate_goal is not None
+        and args.point_goal_pose_source == "stella"
+        and float(args.localization_timeout_sec) <= 0.0
+    ):
         parser.error("--localization-timeout-sec must be positive.")
     if coordinate_goal is not None and float(args.max_goal_distance_m) <= 0.0:
         parser.error("--max-goal-distance-m must be positive.")
@@ -177,7 +205,9 @@ def main() -> int:
         "parsed args "
         f"ros1={args.ros1} config={args.config} device={args.device} "
         f"image_topic={args.image_topic} camera_info_topic={args.camera_info_topic} "
-        f"coordinate_goal={coordinate_goal}"
+        f"coordinate_goal={coordinate_goal} pose_source={args.point_goal_pose_source} "
+        f"cmd_vel_linear_scale={args.cmd_vel_integrated_linear_scale} "
+        f"cmd_vel_angular_scale={args.cmd_vel_integrated_angular_scale}"
     )
     _trace("creating RuleAvoidanceRuntime")
     runtime = RuleAvoidanceRuntime.from_config_path(
@@ -223,6 +253,9 @@ def main() -> int:
             goal_y_m=None if coordinate_goal is None else coordinate_goal[1],
             localization_timeout_sec=float(args.localization_timeout_sec),
             localization_recovery_confirm_sec=float(args.localization_recovery_confirm_sec),
+            point_goal_pose_source=args.point_goal_pose_source,
+            cmd_vel_integrated_linear_scale=float(args.cmd_vel_integrated_linear_scale),
+            cmd_vel_integrated_angular_scale=float(args.cmd_vel_integrated_angular_scale),
             rate_hz=float(args.rate_hz),
         )
         _trace("ROS adapter ready; entering spin loop")

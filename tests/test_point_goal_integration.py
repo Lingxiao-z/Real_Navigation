@@ -14,6 +14,7 @@ from real_navigation.point_goal import (
 )
 from real_navigation.core import VelocityCommand
 from real_navigation.ros_interface import (
+    CommandIntegratedPose,
     LocalizationRecoveryGate,
     Ros1RuleAvoidanceNode,
     RosTopicConfig,
@@ -60,6 +61,55 @@ class CoordinateGoalTest(unittest.TestCase):
         self.assertIsNone(args.goal_x_m)
         self.assertIsNone(args.goal_y_m)
         self.assertFalse(args.point_goal_active)
+
+    def test_cmd_vel_integrated_pose_source_is_explicit(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--ros1",
+                "--goal-x-m",
+                "20",
+                "--goal-y-m",
+                "0",
+                "--point-goal-pose-source",
+                "cmd_vel_integrated",
+                "--cmd-vel-integrated-linear-scale",
+                "0.6",
+                "--cmd-vel-integrated-angular-scale",
+                "0.0",
+            ]
+        )
+        self.assertEqual(args.point_goal_pose_source, "cmd_vel_integrated")
+        self.assertAlmostEqual(args.cmd_vel_integrated_linear_scale, 0.6)
+        self.assertAlmostEqual(args.cmd_vel_integrated_angular_scale, 0.0)
+
+
+class CommandIntegratedPoseTest(unittest.TestCase):
+    def test_straight_command_integrates_forward_distance(self) -> None:
+        pose = CommandIntegratedPose()
+        pose.set_command(VelocityCommand(linear_x_mps=0.4, angular_z_rps=0.0), 0.0)
+        for step in range(1, 51):
+            pose.update(step * 0.1)
+        state = pose.as_pose()
+        self.assertAlmostEqual(state["x_m"], 2.0, places=6)
+        self.assertAlmostEqual(state["y_m"], 0.0, places=6)
+        self.assertAlmostEqual(state["yaw_rad"], 0.0, places=6)
+
+    def test_turning_command_integrates_yaw(self) -> None:
+        pose = CommandIntegratedPose()
+        pose.set_command(VelocityCommand(linear_x_mps=0.0, angular_z_rps=0.5), 0.0)
+        pose.update(2.0, max_dt_sec=2.0)
+        state = pose.as_pose()
+        self.assertAlmostEqual(state["x_m"], 0.0, places=6)
+        self.assertAlmostEqual(state["y_m"], 0.0, places=6)
+        self.assertAlmostEqual(state["yaw_rad"], 1.0, places=6)
+
+    def test_linear_scale_calibrates_estimated_physical_distance(self) -> None:
+        pose = CommandIntegratedPose(linear_scale=0.6)
+        pose.set_command(VelocityCommand(linear_x_mps=1.0, angular_z_rps=0.0), 0.0)
+        pose.update(5.0, max_dt_sec=5.0)
+        state = pose.as_pose()
+        self.assertAlmostEqual(state["x_m"], 3.0, places=6)
+        self.assertAlmostEqual(state["cmd_vel_integrated_linear_scale"], 0.6)
 
 
 class LocalizationHealthTest(unittest.TestCase):
@@ -292,6 +342,24 @@ class RosSubscriptionSwitchTest(unittest.TestCase):
         self.assertIsNotNone(node._odom_sub)
         self.assertIsNotNone(node._localization_status_sub)
 
+    def test_cmd_vel_integrated_coordinate_mode_does_not_subscribe_to_stella(self) -> None:
+        with fake_ros_modules() as rospy:
+            node = Ros1RuleAvoidanceNode(
+                runtime=object(),
+                topics=self.topics,
+                goal_x_m=20.0,
+                goal_y_m=0.0,
+                point_goal_pose_source="cmd_vel_integrated",
+                cmd_vel_integrated_linear_scale=0.6,
+                cmd_vel_integrated_angular_scale=0.0,
+            )
+        self.assertEqual(rospy.subscriber_topics, ["/image", "/camera_info"])
+        self.assertIsNone(node._odom_sub)
+        self.assertIsNone(node._localization_status_sub)
+        self.assertIsNotNone(node._goal_distance_pub)
+        self.assertAlmostEqual(node._command_pose.linear_scale, 0.6)
+        self.assertAlmostEqual(node._command_pose.angular_scale, 0.0)
+
     def test_tracking_loss_publishes_unmodified_normal_speed_command(self) -> None:
         class Runtime:
             def __init__(self) -> None:
@@ -364,6 +432,33 @@ class RosSubscriptionSwitchTest(unittest.TestCase):
 
         distance = node._goal_distance_pub.messages[-1]
         self.assertAlmostEqual(distance.data, 15.0)
+
+    def test_cmd_vel_integrated_mode_publishes_remaining_goal_distance(self) -> None:
+        class Runtime:
+            def __init__(self) -> None:
+                self.point_goal_active: bool | None = None
+
+            def compute(self, image: object, **kwargs: object):
+                self.point_goal_active = bool(kwargs["point_goal_active"])
+                command = VelocityCommand(linear_x_mps=0.4, angular_z_rps=0.0)
+                return types.SimpleNamespace(command=command, to_dict=command.to_dict)
+
+        runtime = Runtime()
+        with fake_ros_modules():
+            node = Ros1RuleAvoidanceNode(
+                runtime=runtime,
+                topics=self.topics,
+                goal_x_m=20.0,
+                goal_y_m=0.0,
+                point_goal_pose_source="cmd_vel_integrated",
+            )
+            node._image = object()
+            node._frame_id = 1
+            node.spin()
+
+        self.assertTrue(runtime.point_goal_active)
+        distance = node._goal_distance_pub.messages[-1]
+        self.assertAlmostEqual(distance.data, 20.0)
 
     def test_wheel_fallback_keeps_point_goal_active(self) -> None:
         class Runtime:

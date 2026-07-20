@@ -11,7 +11,11 @@ from PIL import Image as PILImage
 
 from .core import RuleAvoidanceRuntime, VelocityCommand
 from .diffusion_policy_runtime import DiffusionNavigationRuntime
-from .point_goal import coordinate_goal_from_pose, resolve_optional_coordinate_goal
+from .point_goal import (
+    coordinate_goal_from_pose,
+    normalize_angle_rad,
+    resolve_optional_coordinate_goal,
+)
 
 
 def _trace(message: str) -> None:
@@ -209,6 +213,61 @@ class LocalizationRecoveryGate:
         )
 
 
+@dataclass
+class CommandIntegratedPose:
+    """Simple unicycle pose estimate from the commands this node publishes."""
+
+    x_m: float = 0.0
+    y_m: float = 0.0
+    yaw_rad: float = 0.0
+    linear_scale: float = 1.0
+    angular_scale: float = 1.0
+    last_update_sec: float | None = None
+    last_command: VelocityCommand = VelocityCommand(0.0, 0.0)
+
+    def update(self, now_sec: float, *, max_dt_sec: float = 0.5) -> None:
+        now_sec = float(now_sec)
+        if self.last_update_sec is None:
+            self.last_update_sec = now_sec
+            return
+        dt = max(0.0, min(now_sec - self.last_update_sec, float(max_dt_sec)))
+        self.last_update_sec = now_sec
+        if dt <= 0.0:
+            return
+
+        linear_x_mps = float(self.last_command.linear_x_mps) * float(self.linear_scale)
+        angular_z_rps = float(self.last_command.angular_z_rps) * float(self.angular_scale)
+        yaw_before = float(self.yaw_rad)
+        if abs(angular_z_rps) < 1e-6:
+            self.x_m += linear_x_mps * dt * float(np.cos(yaw_before))
+            self.y_m += linear_x_mps * dt * float(np.sin(yaw_before))
+            return
+
+        yaw_after = normalize_angle_rad(yaw_before + angular_z_rps * dt)
+        radius_m = linear_x_mps / angular_z_rps
+        self.x_m += radius_m * (float(np.sin(yaw_after)) - float(np.sin(yaw_before)))
+        self.y_m -= radius_m * (float(np.cos(yaw_after)) - float(np.cos(yaw_before)))
+        self.yaw_rad = yaw_after
+
+    def set_command(self, command: VelocityCommand, now_sec: float) -> None:
+        self.update(now_sec)
+        self.last_command = command
+
+    def stop(self, now_sec: float) -> None:
+        self.set_command(VelocityCommand(0.0, 0.0), now_sec)
+
+    def as_pose(self) -> dict[str, float]:
+        return {
+            "x_m": float(self.x_m),
+            "y_m": float(self.y_m),
+            "z_m": 0.0,
+            "yaw_rad": float(self.yaw_rad),
+            "yaw_deg": float(np.degrees(self.yaw_rad)),
+            "cmd_vel_integrated_linear_scale": float(self.linear_scale),
+            "cmd_vel_integrated_angular_scale": float(self.angular_scale),
+        }
+
+
 class Ros1RuleAvoidanceNode:
     """ROS1 adapter for the rule-based runtime.
 
@@ -228,9 +287,19 @@ class Ros1RuleAvoidanceNode:
         goal_y_m: float | None = None,
         localization_timeout_sec: float = 1.0,
         localization_recovery_confirm_sec: float = 0.5,
+        point_goal_pose_source: str = "stella",
+        cmd_vel_integrated_linear_scale: float = 1.0,
+        cmd_vel_integrated_angular_scale: float = 1.0,
         rate_hz: float = 10.0,
     ) -> None:
         coordinate_goal = resolve_optional_coordinate_goal(goal_x_m, goal_y_m)
+        point_goal_pose_source = str(point_goal_pose_source or "stella").strip().lower()
+        valid_pose_sources = {"stella", "cmd_vel_integrated"}
+        if point_goal_pose_source not in valid_pose_sources:
+            raise ValueError(
+                "point_goal_pose_source must be one of "
+                f"{sorted(valid_pose_sources)}, got {point_goal_pose_source!r}."
+            )
         try:
             import rospy
             from geometry_msgs.msg import Twist
@@ -249,8 +318,18 @@ class Ros1RuleAvoidanceNode:
         self.goal_distance_m = float(goal_distance_m)
         self.coordinate_goal = coordinate_goal
         self.point_goal_active = bool(point_goal_active or coordinate_goal is not None)
+        self.point_goal_pose_source = point_goal_pose_source
+        self.cmd_vel_integrated_linear_scale = float(cmd_vel_integrated_linear_scale)
+        self.cmd_vel_integrated_angular_scale = float(cmd_vel_integrated_angular_scale)
+        if not np.isfinite(self.cmd_vel_integrated_linear_scale) or self.cmd_vel_integrated_linear_scale <= 0.0:
+            raise ValueError("cmd_vel_integrated_linear_scale must be a positive finite number.")
+        if not np.isfinite(self.cmd_vel_integrated_angular_scale) or self.cmd_vel_integrated_angular_scale < 0.0:
+            raise ValueError("cmd_vel_integrated_angular_scale must be a non-negative finite number.")
         self.localization_timeout_sec = float(localization_timeout_sec)
-        if self.coordinate_goal is not None and self.localization_timeout_sec <= 0.0:
+        self.uses_external_localization = (
+            self.coordinate_goal is not None and self.point_goal_pose_source == "stella"
+        )
+        if self.uses_external_localization and self.localization_timeout_sec <= 0.0:
             raise ValueError("localization_timeout_sec must be positive.")
         self.localization_recovery_confirm_sec = max(
             float(localization_recovery_confirm_sec), 0.0
@@ -275,6 +354,10 @@ class Ros1RuleAvoidanceNode:
         self._last_stop_reason: str | None = None
         self._last_localization_mode: str | None = None
         self._last_goal_distance_log_time = 0.0
+        self._command_pose = CommandIntegratedPose(
+            linear_scale=self.cmd_vel_integrated_linear_scale,
+            angular_scale=self.cmd_vel_integrated_angular_scale,
+        )
 
         self._image_sub = rospy.Subscriber(topics.image, Image, self._image_callback, queue_size=1)
         self._camera_info_sub = rospy.Subscriber(
@@ -283,7 +366,7 @@ class Ros1RuleAvoidanceNode:
             self._camera_info_callback,
             queue_size=1,
         )
-        if self.coordinate_goal is not None:
+        if self.uses_external_localization:
             try:
                 from nav_msgs.msg import Odometry
             except ModuleNotFoundError as exc:
@@ -305,6 +388,14 @@ class Ros1RuleAvoidanceNode:
                 Float64,
                 queue_size=1,
             )
+        elif self.coordinate_goal is not None:
+            self._odom_sub = None
+            self._localization_status_sub = None
+            self._goal_distance_pub = rospy.Publisher(
+                topics.point_goal_distance,
+                Float64,
+                queue_size=1,
+            )
         else:
             self._odom_sub = None
             self._localization_status_sub = None
@@ -321,10 +412,14 @@ class Ros1RuleAvoidanceNode:
             _trace(
                 "coordinate point-goal enabled "
                 f"goal=({self.coordinate_goal[0]:.3f}, {self.coordinate_goal[1]:.3f}) "
-                f"odometry={topics.odometry} localization_status={topics.localization_status} "
+                f"pose_source={self.point_goal_pose_source} "
+                f"odometry={topics.odometry if self.uses_external_localization else 'disabled'} "
+                f"localization_status={topics.localization_status if self.uses_external_localization else 'disabled'} "
                 f"distance_topic={topics.point_goal_distance} "
                 f"timeout_sec={self.localization_timeout_sec:.3f} "
                 f"recovery_confirm_sec={self.localization_recovery_confirm_sec:.3f}"
+                f" cmd_vel_linear_scale={self.cmd_vel_integrated_linear_scale:.3f} "
+                f"cmd_vel_angular_scale={self.cmd_vel_integrated_angular_scale:.3f}"
             )
 
     def _image_callback(self, message: Any) -> None:
@@ -454,6 +549,7 @@ class Ros1RuleAvoidanceNode:
             "linear_x_mps": 0.0,
             "angular_z_rps": 0.0,
         }
+        self._command_pose.stop(time.monotonic())
         self._cmd_vel_pub.publish(self.Twist())
         self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
         if reason != self._last_stop_reason:
@@ -462,6 +558,7 @@ class Ros1RuleAvoidanceNode:
 
     def _shutdown_callback(self) -> None:
         try:
+            self._command_pose.stop(time.monotonic())
             self._cmd_vel_pub.publish(self.Twist())
         except Exception:
             pass
@@ -484,48 +581,57 @@ class Ros1RuleAvoidanceNode:
             localization_decision = None
             if self.coordinate_goal is not None:
                 now = time.monotonic()
-                pose_age_sec = None if pose_received_at is None else max(0.0, now - pose_received_at)
-                status_age_sec = (
-                    None
-                    if localization_status_received_at is None
-                    else max(0.0, now - localization_status_received_at)
-                )
-                health_reason = localization_unavailable_reason(
-                    pose=pose,
-                    pose_age_sec=pose_age_sec,
-                    status=localization_status,
-                    status_age_sec=status_age_sec,
-                    timeout_sec=self.localization_timeout_sec,
-                )
-                localization_decision = self._localization_recovery_gate.update(
-                    localization_ready=health_reason is None,
-                    now_sec=now,
-                    failure_reason=health_reason,
-                )
-                if localization_decision.mode != self._last_localization_mode:
-                    _trace(
-                        "localization control mode changed "
-                        f"mode={localization_decision.mode} "
-                        f"reason={localization_decision.reason}"
-                    )
-                    self._last_localization_mode = localization_decision.mode
-                if localization_decision.mode == "waiting":
-                    self._publish_coordinate_stop(
-                        reason=localization_decision.reason or "stella_localization_unavailable",
-                        frame_id=frame_id,
-                        pose=pose,
-                        localization_status=localization_status,
-                        localization_mode=localization_decision.mode,
-                        loss_elapsed_sec=localization_decision.loss_elapsed_sec,
-                    )
-                    rate.sleep()
-                    continue
-                if localization_decision.mode == "tracking":
+                if self.point_goal_pose_source == "cmd_vel_integrated":
+                    self._command_pose.update(now)
+                    pose = self._command_pose.as_pose()
                     coordinate_goal_state = coordinate_goal_from_pose(
                         goal_x_m=self.coordinate_goal[0],
                         goal_y_m=self.coordinate_goal[1],
                         current_pose=pose,
                     )
+                else:
+                    pose_age_sec = None if pose_received_at is None else max(0.0, now - pose_received_at)
+                    status_age_sec = (
+                        None
+                        if localization_status_received_at is None
+                        else max(0.0, now - localization_status_received_at)
+                    )
+                    health_reason = localization_unavailable_reason(
+                        pose=pose,
+                        pose_age_sec=pose_age_sec,
+                        status=localization_status,
+                        status_age_sec=status_age_sec,
+                        timeout_sec=self.localization_timeout_sec,
+                    )
+                    localization_decision = self._localization_recovery_gate.update(
+                        localization_ready=health_reason is None,
+                        now_sec=now,
+                        failure_reason=health_reason,
+                    )
+                    if localization_decision.mode != self._last_localization_mode:
+                        _trace(
+                            "localization control mode changed "
+                            f"mode={localization_decision.mode} "
+                            f"reason={localization_decision.reason}"
+                        )
+                        self._last_localization_mode = localization_decision.mode
+                    if localization_decision.mode == "waiting":
+                        self._publish_coordinate_stop(
+                            reason=localization_decision.reason or "stella_localization_unavailable",
+                            frame_id=frame_id,
+                            pose=pose,
+                            localization_status=localization_status,
+                            localization_mode=localization_decision.mode,
+                            loss_elapsed_sec=localization_decision.loss_elapsed_sec,
+                        )
+                        rate.sleep()
+                        continue
+                    if localization_decision.mode == "tracking":
+                        coordinate_goal_state = coordinate_goal_from_pose(
+                            goal_x_m=self.coordinate_goal[0],
+                            goal_y_m=self.coordinate_goal[1],
+                            current_pose=pose,
+                        )
             if image is None:
                 if self.coordinate_goal is not None:
                     self._publish_coordinate_stop(
@@ -606,13 +712,31 @@ class Ros1RuleAvoidanceNode:
             if coordinate_goal_state is not None:
                 metadata.update(coordinate_goal_state)
                 metadata["localization_ready"] = True
-                metadata["localization_tracking_state"] = localization_status.get("tracking_state")
-                metadata["localization_navigation_mode"] = localization_status.get(
-                    "navigation_mode"
+                metadata["localization_tracking_state"] = (
+                    None if localization_status is None else localization_status.get("tracking_state")
                 )
-                metadata["localization_pose_age_sec"] = float(pose_age_sec)
-                metadata["localization_status_age_sec"] = float(status_age_sec)
-                metadata["localization_mode"] = "tracking"
+                metadata["localization_navigation_mode"] = (
+                    "cmd_vel_integrated"
+                    if self.point_goal_pose_source == "cmd_vel_integrated"
+                    else localization_status.get("navigation_mode")
+                )
+                metadata["localization_pose_age_sec"] = (
+                    0.0 if self.point_goal_pose_source == "cmd_vel_integrated" else float(pose_age_sec)
+                )
+                metadata["localization_status_age_sec"] = (
+                    0.0
+                    if self.point_goal_pose_source == "cmd_vel_integrated"
+                    else float(status_age_sec)
+                )
+                metadata["localization_mode"] = self.point_goal_pose_source
+                metadata["robot_pose"] = pose
+                if self.point_goal_pose_source == "cmd_vel_integrated":
+                    metadata["cmd_vel_integrated_linear_scale"] = float(
+                        self.cmd_vel_integrated_linear_scale
+                    )
+                    metadata["cmd_vel_integrated_angular_scale"] = float(
+                        self.cmd_vel_integrated_angular_scale
+                    )
                 metadata["point_goal_suspended"] = False
                 goal_distance_m = float(coordinate_goal_state["goal_distance_m"])
                 self._goal_distance_pub.publish(self.Float64(data=goal_distance_m))
@@ -643,6 +767,7 @@ class Ros1RuleAvoidanceNode:
                 )
             metadata.update(published_command.to_dict())
             self._cmd_vel_pub.publish(twist_from_command(published_command))
+            self._command_pose.set_command(published_command, time.monotonic())
             self._status_pub.publish(self.String(data=json.dumps(metadata, ensure_ascii=False)))
             if trace_this_frame:
                 _trace(
