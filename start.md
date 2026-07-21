@@ -149,7 +149,6 @@ python run_rule_avoidance.py --ros1 \
   --status-topic /omniguard/status \
   --rate-hz 10 \
   --device auto \
-  --save-first-debug \
   --output-dir /home/rapidlab/project/real_navigation/outputs \
   --goal-x-m 20.0 \
   --goal-y-m 0.0 \
@@ -158,6 +157,8 @@ python run_rule_avoidance.py --ros1 \
   --cmd-vel-integrated-angular-scale 1.0 \
   --goal-distance-topic /omniguard/point_goal_distance
 ```
+坐标系为启动时刻的机器人坐标系：`x` 正方向是机器人启动时的正前方，`y` 正方向是启动时的左侧。只提供 `goal-x-m` 或只提供 `goal-y-m` 会直接拒绝启动。`cmd_vel_integrated` 是开环积分，适合简单场地和低速测试；如果轮子打滑、被外力推动或长时间绕行，距离误差会累积。若实测距离短于设定距离，用 `--cmd-vel-integrated-linear-scale` 标定，计算方式为 `实测直线距离 / 设定目标距离`；例如设定 5 m、实测约 3 m，则使用 `--cmd-vel-integrated-linear-scale 0.6`。
+
 
 如果后续重新启用了可靠的 stella_vslam 定位，也可以使用 stella 模式。启动 stella_vslam 并确认 `/stella_vslam/status` 为 `Tracking` 后，在同一条命令末尾增加目标参数。例如正前方 20 m：
 
@@ -180,23 +181,4 @@ python run_rule_avoidance.py --ros1 \
   --goal-distance-topic /omniguard/point_goal_distance
 ```
 
-坐标系为启动时刻的机器人坐标系：`x` 正方向是机器人启动时的正前方，`y` 正方向是启动时的左侧。只提供 `goal-x-m` 或只提供 `goal-y-m` 会直接拒绝启动。`cmd_vel_integrated` 是开环积分，适合简单场地和低速测试；如果轮子打滑、被外力推动或长时间绕行，距离误差会累积。若实测距离短于设定距离，用 `--cmd-vel-integrated-linear-scale` 标定，计算方式为 `实测直线距离 / 设定目标距离`；例如设定 5 m、实测约 3 m，则使用 `--cmd-vel-integrated-linear-scale 0.6`。
 
-
-conda activate navidiffusor
-cd ~/project/real_navigation
-
-python run_rule_avoidance.py --ros1 \
-  --image-topic /rgb/image_raw \
-  --camera-info-topic /rgb/camera_info \
-  --cmd-vel-topic /cmd_vel \
-  --status-topic /omniguard/status \
-  --rate-hz 10 \
-  --device auto \
-  --output-dir /home/rapidlab/project/real_navigation/outputs \
-  --goal-x-m 100.0 \
-  --goal-y-m 0.0 \
-  --point-goal-pose-source cmd_vel_integrated \
-  --cmd-vel-integrated-linear-scale 1.0 \
-  --cmd-vel-integrated-angular-scale 1.0 \
-  --goal-distance-topic /omniguard/point_goal_distance
